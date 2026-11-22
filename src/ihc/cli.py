@@ -400,7 +400,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("security", help="what grants privilege, exposes a credential, or is known-vulnerable?")
     s.add_argument("--json", action="store_true")
-    s.add_argument("--fix", action="store_true", help="let the agent pin unhashed remote fetches — the only class ihc will hand to an agent, and never from the nightly run")
+    s.add_argument("--fix", action="store_true", help="let the agent pin unhashed remote fetches now (the nightly run also does this, behind the security gates)")
     s.add_argument("--cve", action="store_true", help="also scan the live closure for CVEs and mark the ones exploited in the wild (needs network; minutes)")
     s.add_argument("--max-attempts", type=int, default=3)
     s.set_defaults(fn=cmd_security)

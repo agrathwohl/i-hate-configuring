@@ -89,7 +89,7 @@
             environment = lib.mkOption {
               type = lib.types.attrsOf lib.types.str;
               default = { };
-              example = { IHC_FLAKE = "/etc/nixos"; IHC_SWITCH = "1"; };
+              example = { IHC_FLAKE = "/etc/nixos"; };
               description = "Extra environment variables for the ihc unit.";
             };
 
@@ -185,7 +185,7 @@
             environment = lib.mkOption {
               type = lib.types.attrsOf lib.types.str;
               default = { };
-              example = { IHC_FLAKE = "/etc/nixos"; IHC_SWITCH = "1"; };
+              example = { IHC_FLAKE = "/etc/nixos"; };
               description = "Extra environment variables for the ihc unit.";
             };
 
