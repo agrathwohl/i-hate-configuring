@@ -1,0 +1,99 @@
+---
+import { getCollection, render } from 'astro:content';
+import '../site.css';
+
+export async function getStaticPaths() {
+  const docs = await getCollection('docs');
+  return docs.map((entry) => ({ params: { slug: entry.id === 'README' ? undefined : entry.id }, props: { entry } }));
+}
+
+const PAGES = [
+  ['README', 'Overview'],
+  ['install', 'Installation'],
+  ['steering', 'Steering ihc'],
+  ['nightly-run', 'The nightly run'],
+  ['safety', 'Safety'],
+  ['decisions', 'Decisions and notifications'],
+  ['security', 'Security'],
+  ['tools', 'Other tools'],
+  ['troubleshooting', 'Troubleshooting'],
+  ['reference', 'Reference'],
+];
+const REPO = 'https://github.com/agrathwohl/i-hate-configuring';
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const href = (id) => `${base}/${id === 'README' ? '' : `${id}/`}`;
+
+const { entry } = Astro.props;
+const { Content, headings } = await render(entry);
+const isHome = entry.id === 'README';
+const title = isHome ? 'ihc documentation' : `${headings.find((h) => h.depth === 1)?.text ?? entry.id} · ihc`;
+const sections = isHome ? [] : headings.filter((h) => h.depth === 2);
+const at = PAGES.findIndex(([id]) => id === entry.id);
+const prev = PAGES[at - 1];
+const next = PAGES[at + 1];
+---
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>{title}</title>
+<meta name="description" content="ihc keeps a Nix configuration up to date every night, proves each change before it activates it, and rolls back on a regression.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=B612:wght@400;700&family=B612+Mono:wght@400;700&display=swap">
+</head>
+<body class={isHome ? 'home' : undefined}>
+<a class="skip" href="#content">Skip to content</a>
+<header class="top">
+  <div class="top-inner">
+    <a class="brand" href={href('README')}>ihc</a>
+    <span class="brand-sub">documentation</span>
+    <a class="repo" href={REPO}>GitHub</a>
+  </div>
+</header>
+<div class="frame">
+  <nav class="side" aria-label="Documentation">
+    <ol class="pages">
+      {PAGES.map(([id, label]) => (
+        <li>
+          <a href={href(id)} aria-current={id === entry.id ? 'page' : undefined}>{label}</a>
+          {id === entry.id && sections.length > 0 && (
+            <ol class="toc">
+              {sections.map((h) => <li><a href={`#${h.slug}`}>{h.text}</a></li>)}
+            </ol>
+          )}
+        </li>
+      ))}
+    </ol>
+  </nav>
+  <main id="content">
+    <article class="doc"><Content /></article>
+    <footer class="pager">
+      {prev ? <a class="prev" href={href(prev[0])}><span>Previous</span>{prev[1]}</a> : <span></span>}
+      {next ? <a class="next" href={href(next[0])}><span>Next</span>{next[1]}</a> : <span></span>}
+      <a class="edit" href={`${REPO}/blob/master/docs/${entry.id}.md`}>Edit this page on GitHub</a>
+    </footer>
+  </main>
+</div>
+<script>
+  for (const pre of document.querySelectorAll('pre.astro-code')) {
+    const box = document.createElement('div');
+    box.className = 'code';
+    pre.replaceWith(box);
+    box.append(pre);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = 'Copy';
+    btn.addEventListener('click', () => {
+      const text = pre.innerText.replace(/^\$ /gm, '');
+      navigator.clipboard.writeText(text).then(
+        () => { btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = 'Copy'; }, 1500); },
+        () => { btn.textContent = 'Select to copy'; },
+      );
+    });
+    box.append(btn);
+  }
+</script>
+</body>
+</html>
