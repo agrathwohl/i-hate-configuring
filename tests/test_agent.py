@@ -62,6 +62,11 @@ class CleanEnvTests(unittest.TestCase):
         self.assertNotIn("OPENAI_API_KEY", env)
         self.assertEqual(env["IHC_AGENT"], "1")
 
+    def test_agent_commands_run_in_the_foreground(self):
+        env = agent.clean_env()
+        self.assertEqual(env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"], "1")
+        self.assertEqual(env["BASH_DEFAULT_TIMEOUT_MS"], str(agent.AGENT_TIMEOUT * 1000))
+
 
 class BuildCmdTests(unittest.TestCase):
     def setUp(self):
@@ -74,6 +79,7 @@ class BuildCmdTests(unittest.TestCase):
         i = argv.index("-p")
         self.assertEqual(argv[0], "claude")
         self.assertEqual(argv[i:i + 3], ["-p", "--permission-mode", "bypassPermissions"])
+        self.assertEqual(argv[i - 2:i], ["--disallowedTools", "Monitor"])
         self.assertIn("--add-dir", argv)
         self.assertEqual(argv[argv.index("--add-dir") + 1], str(HM_FIXTURE))
         self.assertEqual(argv[-1], "P")

@@ -42,6 +42,10 @@ def clean_env() -> dict:
     env = {k: v for k, v in os.environ.items() if k not in STRIP_ENV}
     env["IHC_AGENT"] = "1"
     env.setdefault("TERM", "dumb")
+    # nothing notifies `claude -p` when a background command ends, so it waited until AGENT_TIMEOUT:
+    # every command runs in the foreground, for as long as the agent may run
+    env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] = "1"
+    env["BASH_DEFAULT_TIMEOUT_MS"] = str(AGENT_TIMEOUT * 1000)
     return env
 
 
@@ -103,7 +107,8 @@ def build_cmd(name: str, prompt: str, cfg: nix.Config, model: str | None = None)
         # no --bare: minimal mode skips the stored claude.ai login and reports "Not logged in"
         # --add-dir is variadic and would swallow the prompt: it goes first, `-p` terminates it
         argv = ["claude"] + (["--add-dir"] + extra_dirs if extra_dirs else [])
-        argv += ["-p", "--permission-mode", "bypassPermissions", "--output-format", "text", "--no-session-persistence"]
+        # CLAUDE_CODE_DISABLE_BACKGROUND_TASKS (clean_env) leaves Monitor running in the background
+        argv += ["--disallowedTools", "Monitor", "-p","--permission-mode", "bypassPermissions", "--output-format", "text", "--no-session-persistence"]
         if model:
             argv += ["--model", model]
         return argv + [prompt]
