@@ -8,6 +8,7 @@ import re
 import shutil
 import socket
 import subprocess
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -252,13 +253,83 @@ def generations(profile: Path) -> list[Path]:
     parent, base = profile.parent, profile.name
     if not parent.exists():
         return []
-    gens = [p for p in parent.iterdir() if re.fullmatch(r"%s-\d+-link" % re.escape(base), p.name)]
+    try:
+        entries = list(parent.iterdir())
+    except OSError:
+        return []
+    gens = [p for p in entries if re.fullmatch(r"%s-\d+-link" % re.escape(base), p.name)]
     return sorted(gens, key=lambda p: int(p.name.split("-")[-2]))
 
 
 def current_system() -> Path | None:
     p = Path("/run/current-system")
     return p.resolve() if p.exists() else None
+
+
+def booted_system() -> Path | None:
+    p = Path("/run/booted-system")
+    return p.resolve() if p.exists() else None
+
+
+def booted_in_profiles(profile: Path, system_profiles_dir: Path | None = None) -> bool:
+    """Is /run/booted-system backed by an existing system profile generation?
+    If not, reinstalling the bootloader would GC its kernel, initrd and boot entry off /boot."""
+    booted = booted_system()
+    if booted is None:
+        return True
+    want = os.path.realpath(booted)
+    candidates = list(generations(profile))
+    sp_dir = system_profiles_dir if system_profiles_dir is not None else (profile.parent / "system-profiles")
+    if sp_dir.is_dir():
+        try:
+            for p in sp_dir.iterdir():
+                if p.is_symlink() and not p.name.endswith("-link"):
+                    candidates += generations(p)
+        except OSError:
+            pass
+    for link in candidates:
+        try:
+            if os.path.realpath(link) == want:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def deletable_system_generations(profile: Path, keep_days: int, *, now: float | None = None) -> list[str]:
+    """Generation IDs older than keep_days that are safe to delete.
+
+    Never deletes the active profile generation or any generation matching /run/booted-system
+    or /run/current-system, even when they are older than keep_days.
+    """
+    cutoff = (time.time() if now is None else now) - keep_days * 86400
+    protected_targets: set[str] = set()
+    for path in (booted_system(), current_system()):
+        if path is not None:
+            protected_targets.add(os.path.realpath(path))
+    active_link: str | None = None
+    try:
+        if profile.is_symlink():
+            active_link = (profile.parent / os.readlink(profile)).name
+            protected_targets.add(os.path.realpath(profile))
+        elif profile.exists():
+            protected_targets.add(os.path.realpath(profile))
+    except OSError:
+        pass
+    out: list[str] = []
+    for link in generations(profile):
+        if active_link and link.name == active_link:
+            continue
+        try:
+            mtime = link.lstat().st_mtime
+            target = os.path.realpath(link)
+        except OSError:
+            continue
+        if target in protected_targets:
+            continue
+        if mtime < cutoff:
+            out.append(link.name.split("-")[-2])
+    return out
 
 
 def store_path_date(path: Path) -> datetime | None:

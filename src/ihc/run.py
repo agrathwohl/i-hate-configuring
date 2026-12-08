@@ -559,16 +559,31 @@ def cve_remediate(cfg: nix.Config, run: Run, fx: dict, cve: dict | None, max_att
 GC_KEEP_DAYS = int(os.environ.get("IHC_GC_KEEP_DAYS", "14"))
 
 
+def delete_old_system_generations(cfg: nix.Config, run: Run, keep_days: int | None = None, step_name: str = "boot-old-generations") -> list[str]:
+    """Delete only system generations older than keep_days that are neither /run/booted-system,
+    /run/current-system, nor the active system profile generation. Returns deleted generation IDs."""
+    days = GC_KEEP_DAYS if keep_days is None else keep_days
+    if cfg.platform == "hm-only" or not prove.sudo_ok(cfg):
+        return []
+    ids = nix.deletable_system_generations(cfg.system_profile, days)
+    if not ids:
+        run.note("%s: no deletable system generations older than %dd (booted and current generations are protected)" % (step_name, days))
+        return []
+    st = run.step(step_name, ["nix-env", "-p", str(cfg.system_profile), "--delete-generations"] + ids, sudo=True)
+    return ids if st.ok else []
+
+
 def free_boot(cfg: nix.Config, run: Run, fx: dict) -> dict:
     """Drop boot entries of deleted generations; if /boot is still short, delete system generations
-    older than GC_KEEP_DAYS (the same bound as collect_garbage) and drop their entries. Fresh facts."""
+    older than GC_KEEP_DAYS (protecting /run/booted-system and the current generation) and drop their entries. Fresh facts."""
     prove.prune_boot(cfg, run, fx)
     fx = facts_mod.mine(cfg)
     if prove.boot_short(fx) and cfg.platform == "nixos" and prove.sudo_ok(cfg):
-        run.step("boot-old-generations", ["nix-env", "-p", "/nix/var/nix/profiles/system", "--delete-generations", "%dd" % GC_KEEP_DAYS], sudo=True)
-        fx = facts_mod.mine(cfg)
-        prove.prune_boot(cfg, run, fx)
-        fx = facts_mod.mine(cfg)
+        deleted = delete_old_system_generations(cfg, run, GC_KEEP_DAYS, step_name="boot-old-generations")
+        if deleted:
+            fx = facts_mod.mine(cfg)
+            prove.prune_boot(cfg, run, fx, force=True)
+            fx = facts_mod.mine(cfg)
     return fx
 
 
@@ -622,22 +637,54 @@ def closure_sizes(run: Run, targets: list[str]) -> dict[str, int]:
     return sizes
 
 
+def user_profiles(cfg: nix.Config) -> list[Path]:
+    """User-owned Nix profiles safe to age out with --delete-generations <N>d (never the system profile)."""
+    sys_key = os.path.realpath(cfg.system_profile.parent) + "/" + cfg.system_profile.name
+    candidates: list[Path] = []
+    xdg_profiles = Path(os.environ.get("XDG_STATE_HOME") or "~/.local/state").expanduser() / "nix/profiles"
+    per_user = Path("/nix/var/nix/profiles/per-user/%s" % cfg.user)
+    for d in (xdg_profiles, per_user):
+        if not d.is_dir():
+            continue
+        try:
+            for p in sorted(d.iterdir()):
+                if p.is_symlink() and not p.name.endswith("-link"):
+                    candidates.append(p)
+        except OSError:
+            continue
+    if cfg.hm_profile.is_symlink() or cfg.hm_profile.exists():
+        candidates.append(cfg.hm_profile)
+    seen: set[str] = set()
+    out: list[Path] = []
+    for p in candidates:
+        key = os.path.realpath(p.parent) + "/" + p.name
+        if key == sys_key or key in seen:
+            continue
+        seen.add(key)
+        out.append(p)
+    return out
+
+
 def collect_garbage(cfg: nix.Config, run: Run, fx: dict) -> dict:
     """Free store space when the store is short, then report what it could not reclaim.
 
-    Bounded on purpose. `nix-collect-garbage -d` deletes every old generation, and those
-    generations are exactly the rollback targets the proof pipeline depends on. This deletes only
-    generations older than IHC_GC_KEEP_DAYS and the dead paths that fall out of that.
+    Bounded on purpose. Never runs `nix-collect-garbage -d` or `--delete-older-than` against the
+    system profile, because either can delete a >IHC_GC_KEEP_DAYS /run/booted-system generation.
+    Instead ages out user profiles, deletes only non-booted/non-current system generations older
+    than IHC_GC_KEEP_DAYS by explicit ID, and collects unreachable store paths.
     """
     out: dict = {"ran": False, "freed_gib": 0.0, "still_short": False, "pinned": []}
     before = prove.store_short(fx)
     if before is None:
         return out
     out["ran"] = True
-    argv = ["nix-collect-garbage", "--delete-older-than", "%dd" % GC_KEEP_DAYS]
-    run.step("gc-user", argv)
+    for p in user_profiles(cfg):
+        run.step("gc-profile-" + p.name, ["nix-env", "-p", str(p), "--delete-generations", "%dd" % GC_KEEP_DAYS])
     if cfg.platform != "hm-only" and prove.sudo_ok(cfg):
-        run.step("gc-system", argv, sudo=True)
+        delete_old_system_generations(cfg, run, GC_KEEP_DAYS, step_name="gc-system-generations")
+        run.step("gc-store", ["nix-collect-garbage"], sudo=True)
+    else:
+        run.step("gc-store", ["nix-collect-garbage"])
     d = facts_mod.disk()
     after = d.get("nix_store", {}).get("free_gib")
     if after is not None:

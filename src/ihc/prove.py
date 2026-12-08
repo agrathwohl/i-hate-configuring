@@ -64,15 +64,21 @@ def boot_short(facts: dict) -> bool:
     return bool(boot and need and boot["free_gib"] * 1024 < need * BOOT_MULTIPLIER)
 
 
-def prune_boot(cfg: nix.Config, run: Run, facts: dict) -> bool:
-    """Re-run the bootloader install for the *current* generation: it drops entries whose generations no longer exist."""
+def prune_boot(cfg: nix.Config, run: Run, facts: dict, force: bool = False) -> bool:
+    """Re-run the bootloader install for the *current* generation: it drops entries whose generations no longer exist.
+    Refuses to run if /run/booted-system has no profile generation, because systemd-boot would GC its boot entry."""
     entries = facts.get("runtime", {}).get("boot_entries")
     gens = facts.get("runtime", {}).get("system_generations") or 0
     cur = nix.current_system()
-    if cfg.platform != "nixos" or not cur or entries is None or entries <= gens + 1:
+    if cfg.platform != "nixos" or not cur:
+        return False
+    if not force and (entries is None or entries <= gens):
+        return False
+    if not nix.booted_in_profiles(cfg.system_profile):
+        run.note("boot-prune: skipped — /run/booted-system has no profile generation; pruning would remove its boot entry")
         return False
     st = run.step("boot-prune", [str(cur / "bin/switch-to-configuration"), "boot"], sudo=True, env=cfg.env())
-    run.note("boot-prune: %d entries for %d generations -> %s" % (entries, gens, "pruned" if st.ok else "FAILED"))
+    run.note("boot-prune: %s entries for %d generations -> %s" % (entries if entries is not None else "?", gens, "pruned" if st.ok else "FAILED"))
     return st.ok
 
 

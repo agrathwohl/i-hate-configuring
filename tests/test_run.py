@@ -213,21 +213,197 @@ class FixLoopWritesDiffTests(unittest.TestCase):
                 revert.assert_called_once()
 
 
+def _make_system_profile(root: Path, gens: list[tuple[int, str, float]], active: int) -> tuple[Path, dict[int, Path]]:
+    """Build a temporary NixOS system profile tree with symlink mtimes set via utime(follow_symlinks=False)."""
+    import os
+    prof_dir = root / "profiles"
+    store_dir = root / "store"
+    prof_dir.mkdir(parents=True, exist_ok=True)
+    store_dir.mkdir(parents=True, exist_ok=True)
+    targets: dict[int, Path] = {}
+    for num, label, mtime in gens:
+        target = store_dir / label
+        target.mkdir(exist_ok=True)
+        link = prof_dir / ("system-%d-link" % num)
+        link.symlink_to(target)
+        os.utime(link, (mtime, mtime), follow_symlinks=False)
+        targets[num] = target
+    profile = prof_dir / "system"
+    profile.symlink_to("system-%d-link" % active)
+    return profile, targets
+
+
 class FreeBootTests(unittest.TestCase):
-    def _free(self, short):
+    def _free(self, short, deletable=("399",)):
         from unittest.mock import MagicMock, patch
         from ihc import nix, prove, run as runmod
         cfg, run = nix.Config("nixos", Path("/x"), "h", None, None, True, [], [], "h", "u", Path("/x")), MagicMock()
+        run.step.return_value = store.Step("boot-old-generations", [], 0, "", "", 0.0, None)
         with patch.object(prove, "prune_boot") as prune, patch.object(runmod.facts_mod, "mine", return_value={}), \
-             patch.object(prove, "boot_short", side_effect=short), patch.object(prove, "sudo_ok", return_value=True):
+             patch.object(prove, "boot_short", side_effect=short), patch.object(prove, "sudo_ok", return_value=True), \
+             patch.object(nix, "deletable_system_generations", return_value=list(deletable)):
             runmod.free_boot(cfg, run, {})
-        return run.step.call_args_list, prune.call_count
+        return run.step.call_args_list, prune.call_args_list
 
     def test_old_generations_go_only_when_the_prune_was_not_enough(self):
-        self.assertEqual(self._free([False]), ([], 1))
-        steps, prunes = self._free([True])
-        self.assertEqual(steps[0].args[1], ["nix-env", "-p", "/nix/var/nix/profiles/system", "--delete-generations", "14d"])
-        self.assertEqual((steps[0].kwargs, prunes), ({"sudo": True}, 2))
+        steps, prunes = self._free([False])
+        self.assertEqual((steps, len(prunes)), ([], 1))
+        steps, prunes = self._free([True], deletable=["398", "399"])
+        self.assertEqual(steps[0].args[1], ["nix-env", "-p", "/nix/var/nix/profiles/system", "--delete-generations", "398", "399"])
+        self.assertEqual(steps[0].kwargs, {"sudo": True})
+        self.assertEqual(len(prunes), 2)
+        self.assertEqual(prunes[1].kwargs, {"force": True})
+
+    def test_flynix_scenario_deletes_only_399_and_spares_booted_400_and_current_401(self):
+        import time
+        from unittest.mock import MagicMock, patch
+        from ihc import nix, prove, run as runmod
+        now = time.time()
+        with tempfile.TemporaryDirectory() as d:
+            profile, targets = _make_system_profile(
+                Path(d),
+                [
+                    (399, "nixos-system-399", now - 25 * 86400),
+                    (400, "nixos-system-400", now - 20 * 86400),
+                    (401, "nixos-system-401", now - 15 * 86400),
+                ],
+                active=401,
+            )
+            cfg = nix.Config("nixos", Path(d), "h", None, None, True, [], [], "h", "u", Path(d))
+            run = MagicMock()
+            run.step.return_value = store.Step("boot-old-generations", [], 0, "", "", 0.0, None)
+            with patch.object(nix.Config, "system_profile", new_callable=mock.PropertyMock, return_value=profile), \
+                 patch.object(nix, "booted_system", return_value=targets[400]), \
+                 patch.object(nix, "current_system", return_value=targets[400]), \
+                 patch.object(prove, "prune_boot") as prune, \
+                 patch.object(runmod.facts_mod, "mine", return_value={}), \
+                 patch.object(prove, "boot_short", return_value=True), \
+                 patch.object(prove, "sudo_ok", return_value=True):
+                runmod.free_boot(cfg, run, {})
+            self.assertEqual(len(run.step.call_args_list), 1)
+            self.assertEqual(
+                run.step.call_args_list[0].args[1],
+                ["nix-env", "-p", str(profile), "--delete-generations", "399"],
+            )
+            self.assertEqual(run.step.call_args_list[0].kwargs, {"sudo": True})
+            self.assertEqual(prune.call_count, 2)
+
+    def test_flynix_only_400_and_401_deletes_nothing_and_skips_second_prune(self):
+        import time
+        from unittest.mock import MagicMock, patch
+        from ihc import nix, prove, run as runmod
+        now = time.time()
+        with tempfile.TemporaryDirectory() as d:
+            profile, targets = _make_system_profile(
+                Path(d),
+                [
+                    (400, "nixos-system-400", now - 20 * 86400),
+                    (401, "nixos-system-401", now - 15 * 86400),
+                ],
+                active=401,
+            )
+            cfg = nix.Config("nixos", Path(d), "h", None, None, True, [], [], "h", "u", Path(d))
+            run = MagicMock()
+            with patch.object(nix.Config, "system_profile", new_callable=mock.PropertyMock, return_value=profile), \
+                 patch.object(nix, "booted_system", return_value=targets[400]), \
+                 patch.object(nix, "current_system", return_value=targets[400]), \
+                 patch.object(prove, "prune_boot") as prune, \
+                 patch.object(runmod.facts_mod, "mine", return_value={}), \
+                 patch.object(prove, "boot_short", return_value=True), \
+                 patch.object(prove, "sudo_ok", return_value=True):
+                runmod.free_boot(cfg, run, {})
+            self.assertEqual(run.step.call_args_list, [])
+            self.assertEqual(prune.call_count, 1)
+
+    def test_deletable_generations_spares_recent_and_distinct_current_system(self):
+        import time
+        from unittest.mock import patch
+        from ihc import nix
+        now = time.time()
+        with tempfile.TemporaryDirectory() as d:
+            profile, targets = _make_system_profile(
+                Path(d),
+                [
+                    (398, "nixos-system-398", now - 30 * 86400),
+                    (399, "nixos-system-399", now - 25 * 86400),
+                    (400, "nixos-system-400", now - 20 * 86400),
+                    (401, "nixos-system-401", now - 5 * 86400),
+                    (402, "nixos-system-402", now - 16 * 86400),
+                ],
+                active=402,
+            )
+            with patch.object(nix, "booted_system", return_value=targets[399]), \
+                 patch.object(nix, "current_system", return_value=targets[400]):
+                ids = nix.deletable_system_generations(profile, 14, now=now)
+            # 398 (>14d, unprotected) deleted; 399 (booted), 400 (current-system), 401 (<14d), 402 (active profile) spared
+            self.assertEqual(ids, ["398"])
+
+    def test_prune_boot_refuses_when_booted_system_has_no_profile_generation(self):
+        import time
+        from unittest.mock import MagicMock, patch
+        from ihc import nix, prove
+        now = time.time()
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            profile, targets = _make_system_profile(
+                root,
+                [(401, "nixos-system-401", now - 15 * 86400)],
+                active=401,
+            )
+            booted = root / "store" / "nixos-system-400"
+            booted.mkdir(exist_ok=True)
+            cfg = nix.Config("nixos", root, "h", None, None, True, [], [], "h", "u", root)
+            run = MagicMock()
+            fx = {"runtime": {"boot_entries": 2, "system_generations": 1}}
+            with patch.object(nix.Config, "system_profile", new_callable=mock.PropertyMock, return_value=profile), \
+                 patch.object(nix, "booted_system", return_value=booted), \
+                 patch.object(nix, "current_system", return_value=booted):
+                self.assertFalse(prove.prune_boot(cfg, run, fx))
+                self.assertFalse(prove.prune_boot(cfg, run, fx, force=True))
+            run.step.assert_not_called()
+
+    def test_prune_boot_runs_when_booted_is_in_profiles_and_entries_exceed_gens(self):
+        import time
+        from unittest.mock import MagicMock, patch
+        from ihc import nix, prove
+        now = time.time()
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            profile, targets = _make_system_profile(
+                root,
+                [
+                    (400, "nixos-system-400", now - 20 * 86400),
+                    (401, "nixos-system-401", now - 15 * 86400),
+                ],
+                active=401,
+            )
+            cfg = nix.Config("nixos", root, "h", None, None, True, [], [], "h", "u", root)
+            run = MagicMock()
+            run.step.return_value = store.Step("boot-prune", [], 0, "", "", 0.0, None)
+            fx = {"runtime": {"boot_entries": 3, "system_generations": 2}}
+            with patch.object(nix.Config, "system_profile", new_callable=mock.PropertyMock, return_value=profile), \
+                 patch.object(nix, "booted_system", return_value=targets[400]), \
+                 patch.object(nix, "current_system", return_value=targets[400]):
+                self.assertTrue(prove.prune_boot(cfg, run, fx))
+            self.assertEqual(run.step.call_args_list[0].args[0], "boot-prune")
+            self.assertEqual(run.step.call_args_list[0].args[1], [str(targets[400] / "bin/switch-to-configuration"), "boot"])
+
+    def test_booted_in_profiles_recognizes_named_system_profile(self):
+        import time
+        from unittest.mock import patch
+        from ihc import nix
+        now = time.time()
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            profile, _ = _make_system_profile(root, [(401, "nixos-system-401", now - 15 * 86400)], active=401)
+            booted = root / "store" / "nixos-system-400"
+            booted.mkdir(exist_ok=True)
+            sp = root / "profiles" / "system-profiles"
+            sp.mkdir()
+            (sp / "known-good-1-link").symlink_to(booted)
+            (sp / "known-good").symlink_to("known-good-1-link")
+            with patch.object(nix, "booted_system", return_value=booted):
+                self.assertTrue(nix.booted_in_profiles(profile))
 
 
 class EscalationTests(unittest.TestCase):
@@ -406,14 +582,15 @@ class UnitCannotKillItsOwnActivationTests(unittest.TestCase):
 
 
 class CollectGarbageTests(unittest.TestCase):
-    """ihc frees store space itself. It must never use -d: old generations are the rollback targets."""
+    """ihc frees store space itself. It must never use -d or --delete-older-than on the system profile:
+    old generations (especially /run/booted-system) are the rollback targets."""
 
-    def _go(self, free_before, free_after, stale=(), pendings=()):
+    def _go(self, free_before, free_after, stale=(), pendings=(), user_profs=("/u/home-manager",), deletable=("399",)):
         import tempfile
         from pathlib import Path
         from unittest.mock import patch
         from ihc import facts as facts_mod, nix, prove, run as run_mod, store
-        seen = {"argv": [], "pending": []}
+        seen = {"argv": [], "calls": [], "pending": []}
         with tempfile.TemporaryDirectory() as d:
             cfg = nix.Config("nixos", Path(d), "h", "u", None, True, [], [], "h", "u", Path(d))
             fx = {"runtime": {"disk": {"nix_store": {"free_gib": free_before}}}}
@@ -421,12 +598,18 @@ class CollectGarbageTests(unittest.TestCase):
                  patch.object(store, "PENDING_DIR", Path(d) / "p"), \
                  patch.object(facts_mod, "disk", lambda: {"nix_store": {"free_gib": free_after}}), \
                  patch.object(prove, "sudo_ok", lambda c: True), \
+                 patch.object(run_mod, "user_profiles", lambda c: [Path(p) for p in user_profs]), \
+                 patch.object(nix, "deletable_system_generations", lambda p, days: list(deletable)), \
                  patch.object(run_mod, "stale_profile_links", lambda limit=12: list(stale)), \
                  patch.object(run_mod, "closure_sizes", lambda r, t: {x: 20 * 2**30 for x in t}), \
                  patch.object(run_mod, "pending_list", lambda: list(pendings)), \
                  patch.object(run_mod, "pending_add", lambda *a: seen["pending"].append(a)):
                 run = store.new_run("t")
-                with patch.object(run, "step", lambda name, argv, **kw: seen["argv"].append(argv) or store.Step(name, argv, 0, "", "", 0.0, None)):
+                def fake_step(name, argv, **kw):
+                    seen["argv"].append(argv)
+                    seen["calls"].append((name, argv, kw))
+                    return store.Step(name, argv, 0, "", "", 0.0, None)
+                with patch.object(run, "step", fake_step):
                     return run_mod.collect_garbage(cfg, run, fx), seen
 
     def test_a_store_with_room_is_left_alone(self):
@@ -434,14 +617,107 @@ class CollectGarbageTests(unittest.TestCase):
         self.assertFalse(out["ran"])
         self.assertEqual(seen["argv"], [])
 
-    def test_a_short_store_is_collected_and_never_with_dash_d(self):
+    def test_a_short_store_is_collected_and_never_with_dash_d_or_blind_delete_older_than(self):
         out, seen = self._go(2.0, 40.0)
         self.assertTrue(out["ran"])
         flat = [a for argv in seen["argv"] for a in argv]
         self.assertIn("nix-collect-garbage", flat)
-        self.assertIn("--delete-older-than", flat)
         self.assertNotIn("-d", flat)
         self.assertNotIn("--delete-old", flat)
+        self.assertNotIn("--delete-older-than", flat)
+        self.assertIn(["nix-env", "-p", "/u/home-manager", "--delete-generations", "14d"], seen["argv"])
+        self.assertIn(["nix-env", "-p", "/nix/var/nix/profiles/system", "--delete-generations", "399"], seen["argv"])
+        self.assertIn(["nix-collect-garbage"], seen["argv"])
+
+    def test_flynix_gc_deletes_only_399_and_spares_booted_400_and_current_401(self):
+        import time
+        from unittest.mock import patch
+        from ihc import facts as facts_mod, nix, prove, run as run_mod, store
+        now = time.time()
+        seen = []
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            profile, targets = _make_system_profile(
+                root,
+                [
+                    (399, "nixos-system-399", now - 25 * 86400),
+                    (400, "nixos-system-400", now - 20 * 86400),
+                    (401, "nixos-system-401", now - 15 * 86400),
+                ],
+                active=401,
+            )
+            cfg = nix.Config("nixos", root, "h", "u", None, True, [], [], "h", "u", root)
+            fx = {"runtime": {"disk": {"nix_store": {"free_gib": 2.0}}}}
+            with patch.object(store, "RUNS_DIR", root / "runs"), patch.object(store, "STATE_DIR", root), \
+                 patch.object(store, "PENDING_DIR", root / "p"), \
+                 patch.object(nix.Config, "system_profile", new_callable=mock.PropertyMock, return_value=profile), \
+                 patch.object(nix, "booted_system", return_value=targets[400]), \
+                 patch.object(nix, "current_system", return_value=targets[400]), \
+                 patch.object(run_mod, "user_profiles", lambda c: []), \
+                 patch.object(facts_mod, "disk", lambda: {"nix_store": {"free_gib": 40.0}}), \
+                 patch.object(prove, "sudo_ok", lambda c: True):
+                run = store.new_run("t")
+                with patch.object(run, "step", lambda name, argv, **kw: seen.append((name, argv, kw)) or store.Step(name, argv, 0, "", "", 0.0, None)):
+                    out = run_mod.collect_garbage(cfg, run, fx)
+            self.assertTrue(out["ran"])
+            self.assertEqual(seen, [
+                ("gc-system-generations", ["nix-env", "-p", str(profile), "--delete-generations", "399"], {"sudo": True}),
+                ("gc-store", ["nix-collect-garbage"], {"sudo": True}),
+            ])
+
+    def test_flynix_gc_with_only_booted_400_and_current_401_deletes_no_system_generations(self):
+        import time
+        from unittest.mock import patch
+        from ihc import facts as facts_mod, nix, prove, run as run_mod, store
+        now = time.time()
+        seen = []
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            profile, targets = _make_system_profile(
+                root,
+                [
+                    (400, "nixos-system-400", now - 20 * 86400),
+                    (401, "nixos-system-401", now - 15 * 86400),
+                ],
+                active=401,
+            )
+            cfg = nix.Config("nixos", root, "h", "u", None, True, [], [], "h", "u", root)
+            fx = {"runtime": {"disk": {"nix_store": {"free_gib": 2.0}}}}
+            with patch.object(store, "RUNS_DIR", root / "runs"), patch.object(store, "STATE_DIR", root), \
+                 patch.object(store, "PENDING_DIR", root / "p"), \
+                 patch.object(nix.Config, "system_profile", new_callable=mock.PropertyMock, return_value=profile), \
+                 patch.object(nix, "booted_system", return_value=targets[400]), \
+                 patch.object(nix, "current_system", return_value=targets[400]), \
+                 patch.object(run_mod, "user_profiles", lambda c: []), \
+                 patch.object(facts_mod, "disk", lambda: {"nix_store": {"free_gib": 40.0}}), \
+                 patch.object(prove, "sudo_ok", lambda c: True):
+                run = store.new_run("t")
+                with patch.object(run, "step", lambda name, argv, **kw: seen.append((name, argv, kw)) or store.Step(name, argv, 0, "", "", 0.0, None)):
+                    out = run_mod.collect_garbage(cfg, run, fx)
+            self.assertTrue(out["ran"])
+            self.assertEqual(seen, [("gc-store", ["nix-collect-garbage"], {"sudo": True})])
+
+    def test_user_profiles_excludes_system_profile_and_deduplicates(self):
+        import os
+        from unittest.mock import patch
+        from ihc import nix, run as run_mod
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            xdg = root / "xdg"
+            profs = xdg / "nix/profiles"
+            profs.mkdir(parents=True)
+            hm_gen = profs / "home-manager-1-link"
+            hm_gen.symlink_to(root)
+            hm = profs / "home-manager"
+            hm.symlink_to("home-manager-1-link")
+            ch_gen = profs / "channels-1-link"
+            ch_gen.symlink_to(root)
+            ch = profs / "channels"
+            ch.symlink_to("channels-1-link")
+            cfg = nix.Config("nixos", root, "h", "u", None, True, [], [], "h", "nonexistent-user-xyz", root)
+            with patch.dict(os.environ, {"XDG_STATE_HOME": str(xdg)}):
+                got = run_mod.user_profiles(cfg)
+            self.assertEqual(got, [ch, hm])
 
     def test_it_reports_what_it_freed(self):
         out, _ = self._go(2.0, 40.5)
