@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -355,14 +356,25 @@ KEEP_OUTLINKS = 3  # runs whose built system/home stay GC-rooted; older bundles 
 def prune_runs(keep: int = KEEP_RUNS, keep_outlinks: int = KEEP_OUTLINKS) -> None:
     runs = sorted(p for p in RUNS_DIR.iterdir() if p.is_dir()) if RUNS_DIR.exists() else []
     for old in runs[:-keep]:
-        for f in old.iterdir():
-            f.unlink()
-        old.rmdir()
+        shutil.rmtree(old)
     for old in runs[:-keep_outlinks]:
         for name in ("system", "hm"):
             link = old / name
             if link.is_symlink():
                 link.unlink()  # drops the indirect GC root; the evidence files stay
+        for link in old.glob("target-*"):
+            if link.is_symlink():
+                link.unlink()
+        targets_dir = old / "targets"
+        if targets_dir.is_dir() and not targets_dir.is_symlink():
+            for link in targets_dir.iterdir():
+                if link.is_symlink():
+                    link.unlink()
+            try:
+                if not any(targets_dir.iterdir()):
+                    targets_dir.rmdir()
+            except OSError:
+                pass
 
 
 def last_run_id() -> str | None:

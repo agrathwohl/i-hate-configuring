@@ -42,4 +42,5 @@ def notify(title: str, body: str = "", urgency: str = "normal") -> bool:
 
 
 def _osa(s: str) -> str:
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    clean = s.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return '"' + clean.replace("\\", "\\\\").replace('"', '\\"') + '"'
