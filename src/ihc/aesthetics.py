@@ -1,23 +1,22 @@
 """Aesthetics: does the user's configured look derive from one source of truth on every surface?
 
 Generic for any NixOS / nix-darwin / home-manager user. The theming frameworks are discovered in
-the config trees, the palette is what the theming engine actually wrote, and every enabled surface's
-*generated* config is scanned for colours that are not in that palette. Nothing here is host
-specific and nothing is fixed here: drift is evidence, the fix belongs in the config trees.
+the config trees via `nix_ast`, the palette is what the theming engine actually wrote (with optional
+`nix_graph` eval-probe and AST fallbacks), and every enabled surface's *generated* config is scanned
+for colours that are not in that palette. Nothing here is host specific and nothing is fixed here:
+drift is evidence, the fix belongs in the config trees.
 """
 
 from __future__ import annotations
 
-import functools
 import json
 import re
 from pathlib import Path
+from typing import Any
 
-from . import docs, facts as facts_mod, nix
+from . import docs, facts as facts_mod, nix, nix_ast, nix_graph
 
-# A surface's own config "derives" from the source of truth when it references one of these.
-THEME_REF = r"config\.lib\.stylix\.colors|base0[0-9A-Fa-f]\b|withHashtag|colorScheme\.|colorscheme\.|currentProfile|profileName|stylix\."
-NIX_HEX = r'"#[0-9a-fA-F]{3,8}"|rgba?\(\s*[0-9a-fA-F]{6,8}\s*\)'
+# Generated-config (non-Nix: CSS/INI/TOML/KDL/Lua/JSON) colour & font scanners.
 COLOUR_RE = re.compile(
     r"#([0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?![0-9a-zA-Z_-])"  # a CSS id like #backlight is not #bac
     r"|rgba?\(\s*#?([0-9a-fA-F]{6,8})\s*[,)]"
@@ -29,84 +28,244 @@ FONT_RES = [
 ]
 NEUTRAL = ("#000000", "#ffffff")
 
-# surface -> label, option prefix regex (its `.enable` marks it on), generated files relative to
-# $HOME, and the stylix target name that would theme it.
+# Matches base16 slot names and literal hex/rgb colours inside parsed Nix StringLit nodes.
+_BASE16_IDENT_RE = re.compile(r"base0[0-9A-Fa-f]")
+_BASE16_WORD_RE = re.compile(r"\bbase0[0-9A-Fa-f]\b")
+_STATIC_HEX_RE = re.compile(
+    r"#([0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?![0-9a-zA-Z_-])"
+    r"|rgba?\(\s*[0-9a-fA-F]{6,8}\s*\)"
+)
+_PROFILE_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")
+
+# surface -> label, Nix option attrpath prefixes (`.enable` or configured block marks it on),
+# generated files relative to $HOME, and the stylix target name that would theme it.
 SURFACES: dict[str, dict] = {
-    "kitty": {"label": "kitty", "option": r"programs\.kitty", "paths": [".config/kitty/kitty.conf"], "stylix": "kitty"},
-    "alacritty": {"label": "alacritty", "option": r"programs\.alacritty", "paths": [".config/alacritty/alacritty.toml", ".config/alacritty/alacritty.yml"], "stylix": "alacritty"},
-    "foot": {"label": "foot", "option": r"programs\.foot", "paths": [".config/foot/foot.ini"], "stylix": "foot"},
-    "ghostty": {"label": "ghostty", "option": r"programs\.ghostty", "paths": [".config/ghostty/config"], "stylix": "ghostty"},
-    "wezterm": {"label": "wezterm", "option": r"programs\.wezterm", "paths": [".config/wezterm/wezterm.lua"], "stylix": "wezterm"},
-    "zsh": {"label": "zsh prompt", "option": r"programs\.zsh", "paths": [".zshrc", ".p10k.zsh"], "stylix": "zsh"},
-    "bash": {"label": "bash prompt", "option": r"programs\.bash", "paths": [".bashrc"], "stylix": None},
-    "nushell": {"label": "nushell prompt", "option": r"programs\.nushell", "paths": [".config/nushell/config.nu", ".config/nushell/env.nu"], "stylix": "nushell"},
-    "tmux": {"label": "tmux", "option": r"programs\.tmux", "paths": [".config/tmux/tmux.conf", ".tmux.conf"], "stylix": "tmux"},
-    "neovim": {"label": "neovim", "option": r"programs\.neovim", "paths": [".config/nvim/init.lua"], "stylix": "vim"},
-    "nixvim": {"label": "nixvim", "option": r"programs\.nixvim", "paths": [".config/nvim/init.lua"], "stylix": "nixvim"},
-    "helix": {"label": "helix", "option": r"programs\.helix", "paths": [".config/helix/config.toml"], "stylix": "helix"},
-    "vscode": {"label": "vscode", "option": r"programs\.vscode", "paths": [".config/Code/User/settings.json", ".config/VSCodium/User/settings.json"], "stylix": "vscode"},
-    "hyprland": {"label": "hyprland", "option": r"wayland\.windowManager\.hyprland|programs\.hyprland", "paths": [".config/hypr/hyprland.conf"], "stylix": "hyprland"},
-    "sway": {"label": "sway", "option": r"wayland\.windowManager\.sway", "paths": [".config/sway/config"], "stylix": "sway"},
-    "niri": {"label": "niri", "option": r"programs\.niri|niri\.settings", "paths": [".config/niri/config.kdl"], "stylix": "niri"},
-    "i3": {"label": "i3", "option": r"xsession\.windowManager\.i3", "paths": [".config/i3/config"], "stylix": "i3"},
-    "waybar": {"label": "waybar", "option": r"programs\.waybar", "paths": [".config/waybar/config", ".config/waybar/style.css"], "stylix": "waybar"},
-    "quickshell": {"label": "quickshell", "option": r"programs\.quickshell|quickshell\.", "paths": [".config/quickshell/shell.qml"], "stylix": None},
-    "ags": {"label": "ags", "option": r"programs\.ags", "paths": [".config/ags/config.js", ".config/ags/style.css"], "stylix": "ags"},
-    "hyprpanel": {"label": "hyprpanel", "option": r"programs\.hyprpanel", "paths": [".config/hyprpanel/config.json"], "stylix": "hyprpanel"},
-    "polybar": {"label": "polybar", "option": r"services\.polybar", "paths": [".config/polybar/config.ini"], "stylix": "polybar"},
-    "rofi": {"label": "rofi", "option": r"programs\.rofi", "paths": [".config/rofi/config.rasi"], "stylix": "rofi"},
-    "wofi": {"label": "wofi", "option": r"programs\.wofi", "paths": [".config/wofi/config", ".config/wofi/style.css"], "stylix": "wofi"},
-    "fuzzel": {"label": "fuzzel", "option": r"programs\.fuzzel", "paths": [".config/fuzzel/fuzzel.ini"], "stylix": "fuzzel"},
-    "mako": {"label": "mako", "option": r"services\.mako", "paths": [".config/mako/config"], "stylix": "mako"},
-    "dunst": {"label": "dunst", "option": r"services\.dunst", "paths": [".config/dunst/dunstrc"], "stylix": "dunst"},
-    "swaync": {"label": "swaync", "option": r"services\.swaync|services\.swaynotificationcenter", "paths": [".config/swaync/config.json", ".config/swaync/style.css"], "stylix": "swaync"},
-    "hyprlock": {"label": "hyprlock", "option": r"programs\.hyprlock", "paths": [".config/hypr/hyprlock.conf"], "stylix": "hyprlock"},
-    "swaylock": {"label": "swaylock", "option": r"programs\.swaylock", "paths": [".config/swaylock/config"], "stylix": "swaylock"},
-    "gtk": {"label": "gtk", "option": r"gtk", "paths": [".config/gtk-3.0/settings.ini", ".config/gtk-4.0/settings.ini", ".gtkrc-2.0"], "stylix": "gtk"},
-    "qt": {"label": "qt", "option": r"qt", "paths": [".config/qt5ct/qt5ct.conf", ".config/Kvantum/kvantum.kvconfig"], "stylix": "qt"},
-    "firefox": {"label": "firefox", "option": r"programs\.firefox", "paths": [".mozilla/firefox/*/user.js", ".mozilla/firefox/*/chrome/userChrome.css"], "stylix": "firefox"},
-    "cursor": {"label": "pointer cursor", "option": r"home\.pointerCursor", "paths": [".icons/default/index.theme"], "stylix": "cursor"},
-    "fonts": {"label": "fonts", "option": r"fonts\.fontconfig|stylix\.fonts", "paths": [".config/fontconfig/conf.d/10-hm-fonts.conf"], "stylix": None},
+    "kitty": {"label": "kitty", "options": ("programs.kitty",), "paths": [".config/kitty/kitty.conf"], "stylix": "kitty"},
+    "alacritty": {"label": "alacritty", "options": ("programs.alacritty",), "paths": [".config/alacritty/alacritty.toml", ".config/alacritty/alacritty.yml"], "stylix": "alacritty"},
+    "foot": {"label": "foot", "options": ("programs.foot",), "paths": [".config/foot/foot.ini"], "stylix": "foot"},
+    "ghostty": {"label": "ghostty", "options": ("programs.ghostty",), "paths": [".config/ghostty/config"], "stylix": "ghostty"},
+    "wezterm": {"label": "wezterm", "options": ("programs.wezterm",), "paths": [".config/wezterm/wezterm.lua"], "stylix": "wezterm"},
+    "zsh": {"label": "zsh prompt", "options": ("programs.zsh",), "paths": [".zshrc", ".p10k.zsh"], "stylix": "zsh"},
+    "bash": {"label": "bash prompt", "options": ("programs.bash",), "paths": [".bashrc"], "stylix": None},
+    "nushell": {"label": "nushell prompt", "options": ("programs.nushell",), "paths": [".config/nushell/config.nu", ".config/nushell/env.nu"], "stylix": "nushell"},
+    "tmux": {"label": "tmux", "options": ("programs.tmux",), "paths": [".config/tmux/tmux.conf", ".tmux.conf"], "stylix": "tmux"},
+    "neovim": {"label": "neovim", "options": ("programs.neovim",), "paths": [".config/nvim/init.lua"], "stylix": "vim"},
+    "nixvim": {"label": "nixvim", "options": ("programs.nixvim",), "paths": [".config/nvim/init.lua"], "stylix": "nixvim"},
+    "helix": {"label": "helix", "options": ("programs.helix",), "paths": [".config/helix/config.toml"], "stylix": "helix"},
+    "vscode": {"label": "vscode", "options": ("programs.vscode",), "paths": [".config/Code/User/settings.json", ".config/VSCodium/User/settings.json"], "stylix": "vscode"},
+    "hyprland": {"label": "hyprland", "options": ("wayland.windowManager.hyprland", "programs.hyprland"), "paths": [".config/hypr/hyprland.conf"], "stylix": "hyprland"},
+    "sway": {"label": "sway", "options": ("wayland.windowManager.sway",), "paths": [".config/sway/config"], "stylix": "sway"},
+    "niri": {"label": "niri", "options": ("programs.niri", "niri.settings"), "paths": [".config/niri/config.kdl"], "stylix": "niri"},
+    "i3": {"label": "i3", "options": ("xsession.windowManager.i3",), "paths": [".config/i3/config"], "stylix": "i3"},
+    "waybar": {"label": "waybar", "options": ("programs.waybar",), "paths": [".config/waybar/config", ".config/waybar/style.css"], "stylix": "waybar"},
+    "quickshell": {"label": "quickshell", "options": ("programs.quickshell", "quickshell"), "paths": [".config/quickshell/shell.qml"], "stylix": None},
+    "ags": {"label": "ags", "options": ("programs.ags",), "paths": [".config/ags/config.js", ".config/ags/style.css"], "stylix": "ags"},
+    "hyprpanel": {"label": "hyprpanel", "options": ("programs.hyprpanel",), "paths": [".config/hyprpanel/config.json"], "stylix": "hyprpanel"},
+    "polybar": {"label": "polybar", "options": ("services.polybar",), "paths": [".config/polybar/config.ini"], "stylix": "polybar"},
+    "rofi": {"label": "rofi", "options": ("programs.rofi",), "paths": [".config/rofi/config.rasi"], "stylix": "rofi"},
+    "wofi": {"label": "wofi", "options": ("programs.wofi",), "paths": [".config/wofi/config", ".config/wofi/style.css"], "stylix": "wofi"},
+    "fuzzel": {"label": "fuzzel", "options": ("programs.fuzzel",), "paths": [".config/fuzzel/fuzzel.ini"], "stylix": "fuzzel"},
+    "mako": {"label": "mako", "options": ("services.mako",), "paths": [".config/mako/config"], "stylix": "mako"},
+    "dunst": {"label": "dunst", "options": ("services.dunst",), "paths": [".config/dunst/dunstrc"], "stylix": "dunst"},
+    "swaync": {"label": "swaync", "options": ("services.swaync", "services.swaynotificationcenter"), "paths": [".config/swaync/config.json", ".config/swaync/style.css"], "stylix": "swaync"},
+    "hyprlock": {"label": "hyprlock", "options": ("programs.hyprlock",), "paths": [".config/hypr/hyprlock.conf"], "stylix": "hyprlock"},
+    "swaylock": {"label": "swaylock", "options": ("programs.swaylock",), "paths": [".config/swaylock/config"], "stylix": "swaylock"},
+    "gtk": {"label": "gtk", "options": ("gtk",), "paths": [".config/gtk-3.0/settings.ini", ".config/gtk-4.0/settings.ini", ".gtkrc-2.0"], "stylix": "gtk"},
+    "qt": {"label": "qt", "options": ("qt",), "paths": [".config/qt5ct/qt5ct.conf", ".config/Kvantum/kvantum.kvconfig"], "stylix": "qt"},
+    "firefox": {"label": "firefox", "options": ("programs.firefox",), "paths": [".mozilla/firefox/*/user.js", ".mozilla/firefox/*/chrome/userChrome.css"], "stylix": "firefox"},
+    "cursor": {"label": "pointer cursor", "options": ("home.pointerCursor",), "paths": [".icons/default/index.theme"], "stylix": "cursor"},
+    "fonts": {"label": "fonts", "options": ("fonts.fontconfig", "stylix.fonts"), "paths": [".config/fontconfig/conf.d/10-hm-fonts.conf"], "stylix": None},
 }
 
 
-@functools.lru_cache(maxsize=None)
-def _read(path: str, mtime: int, size: int) -> str:
+# ---- AST helpers -------------------------------------------------------------
+
+def _line_text(path: Path, line_no: int) -> str:
     try:
-        return Path(path).read_text(errors="replace")
+        lines = path.read_text(errors="replace").splitlines()
+        if 1 <= line_no <= len(lines):
+            return lines[line_no - 1].strip()[:160]
     except OSError:
-        return ""
+        pass
+    return ""
 
 
-def _text(path: str) -> str:
-    """File text, cached on (path, mtime, size) so an agent's edits are never read stale."""
+def _parse_file_or_fragment(path: Path) -> nix_ast.Expr | None:
+    """Parse a Nix file via cached `nix_ast.parse_file`, falling back to binding-fragment
+    parsing for standalone binding snippets (e.g. `profileName = "sunset";`)."""
+    ast = nix_ast.parse_file(path)
+    if ast is not None and nix_ast.resolve_bindings(ast, file=path, unwrap_mk=True, resolve_let=True):
+        return ast
     try:
-        st = Path(path).stat()
+        text = path.read_text(errors="replace")
     except OSError:
-        return ""
-    return _read(str(path), st.st_mtime_ns, st.st_size)
+        return ast
+    frags = nix_ast.parse_bindings_fragment(text)
+    if frags:
+        sp = frags[0].span.merge(frags[-1].span)
+        return nix_ast.AttrSet(False, tuple(frags), (), sp)
+    return ast
 
 
-def _with(files: list[Path], pattern: str) -> list[Path]:
-    """The subset of files whose text matches pattern (cheap pre-filter before a real grep)."""
-    rx = re.compile(pattern)
-    return [f for f in files if rx.search(_text(str(f)))]
+def _file_bindings(path: Path) -> list[nix_ast.ResolvedBinding]:
+    ast = _parse_file_or_fragment(path)
+    if ast is None:
+        return []
+    return nix_ast.resolve_bindings(ast, file=path, unwrap_mk=True, resolve_let=True)
+
+
+def _select_chain(expr: nix_ast.Expr) -> tuple[str, ...]:
+    """Flatten `a.b.c` into `("a", "b", "c")` when all segments are static."""
+    if isinstance(expr, nix_ast.Ident):
+        return (expr.name,)
+    if isinstance(expr, nix_ast.Select):
+        base = _select_chain(expr.target)
+        names = expr.path.static_names() or ()
+        return base + names
+    return ()
+
+
+def _surface_option_paths(surface: dict) -> list[tuple[str, ...]] | None:
+    """Return Nix option attrpath tuples for a surface, or None for doc-declared surfaces."""
+    opts = surface.get("options")
+    if opts is None:
+        legacy = surface.get("option")
+        if legacy is None:
+            return None
+        if isinstance(legacy, str):
+            # Support legacy single/alternation option spec if a caller passes a custom surface dict
+            opts = [p.replace(r"\.", ".").rstrip(".") for p in legacy.split("|") if p]
+        else:
+            opts = list(legacy)
+    paths: list[tuple[str, ...]] = []
+    for opt in opts:
+        segs = tuple(nix_graph.parse_option_path(opt))
+        if segs:
+            paths.append(segs)
+    return paths or None
+
+
+def _path_has_prefix(path: tuple[str, ...], prefix: tuple[str, ...]) -> bool:
+    return len(path) >= len(prefix) and path[:len(prefix)] == prefix
+
+
+def _ast_base16_hits(nix_files: list[Path]) -> list[dict]:
+    """AST hits referencing `config.lib.stylix.colors`, `base0X`, or `withHashtag` (never comments)."""
+    results: list[dict] = []
+    for f in nix_files:
+        ast = _parse_file_or_fragment(f)
+        if ast is None:
+            continue
+        hit_lines: set[int] = set()
+        for node in nix_ast.walk(ast):
+            if isinstance(node, nix_ast.Ident):
+                if node.name == "withHashtag" or _BASE16_IDENT_RE.fullmatch(node.name):
+                    hit_lines.add(node.span.line)
+            elif isinstance(node, nix_ast.Select):
+                chain = _select_chain(node)
+                names = node.path.static_names() or ()
+                if (
+                    "withHashtag" in names
+                    or any(_BASE16_IDENT_RE.fullmatch(seg) for seg in names)
+                    or ("lib", "stylix", "colors") in [chain[i:i + 3] for i in range(max(0, len(chain) - 2))]
+                ):
+                    hit_lines.add(node.span.line)
+            elif isinstance(node, nix_ast.StringLit):
+                for ln, ltxt in nix_ast.string_lines(node):
+                    if "withHashtag" in ltxt or _BASE16_WORD_RE.search(ltxt):
+                        hit_lines.add(ln)
+        for ln in sorted(hit_lines):
+            results.append({"file": str(f), "line": ln, "text": _line_text(f, ln)})
+    results.sort(key=lambda h: (h["file"], h["line"]))
+    return results
+
+
+def _has_theme_ref(ast: nix_ast.Expr) -> bool:
+    """True when an AST references a theming source of truth (never matches comments)."""
+    theme_idents = {"withHashtag", "currentProfile", "profileName", "colorScheme", "colorscheme"}
+    for node in nix_ast.walk(ast):
+        if isinstance(node, nix_ast.Ident):
+            if node.name in theme_idents or _BASE16_IDENT_RE.fullmatch(node.name):
+                return True
+        elif isinstance(node, nix_ast.Select):
+            chain = _select_chain(node)
+            if (
+                any(seg in theme_idents or _BASE16_IDENT_RE.fullmatch(seg) for seg in chain)
+                or "stylix" in chain
+            ):
+                return True
+        elif isinstance(node, nix_ast.AttrSet):
+            for b in node.bindings:
+                names = b.path.static_names() or ()
+                if any(seg in ("stylix", "colorScheme", "colorscheme", "currentProfile", "profileName") for seg in names):
+                    return True
+        elif isinstance(node, nix_ast.StringLit):
+            for part in node.parts:
+                if isinstance(part, str) and ("withHashtag" in part or _BASE16_WORD_RE.search(part)):
+                    return True
+    return False
+
+
+def _has_nix_hex(ast: nix_ast.Expr) -> bool:
+    """True when a Nix AST contains hardcoded hex/rgb colour literals inside StringLit nodes."""
+    for node in nix_ast.walk(ast):
+        if isinstance(node, nix_ast.StringLit):
+            for part in node.parts:
+                if isinstance(part, str) and _STATIC_HEX_RE.search(part):
+                    return True
+    return False
 
 
 # ---- frameworks -------------------------------------------------------------
 
 def frameworks(nix_files: list[Path]) -> dict:
     """Which theming sources exist in the config trees, as file/line/text evidence."""
-    patterns = {
-        "stylix": r"stylix\.|base16Scheme|polarity\s*=|^\s*image\s*=",
-        "nix_colors": r"colorScheme|colorschemes",
-        "catppuccin": r"catppuccin\.",
-        "base16_refs": r"config\.lib\.stylix\.colors|base0[0-9A-F]|withHashtag",
+    stylix_hits = nix_ast.find_semantic_hits(
+        nix_files,
+        attr_prefixes=("stylix",),
+        attr_names=("base16Scheme", "polarity"),
+        idents=("stylix",),
+    )
+    nix_colors_hits = nix_ast.find_semantic_hits(
+        nix_files,
+        attr_prefixes=("colorScheme",),
+        attr_names=("colorScheme", "colorschemes"),
+        idents=("colorScheme", "colorschemes"),
+    )
+    catppuccin_hits = nix_ast.find_semantic_hits(
+        nix_files,
+        attr_prefixes=("catppuccin",),
+        attr_names=("catppuccin",),
+        idents=("catppuccin",),
+    )
+    base16_hits = _ast_base16_hits(nix_files)
+
+    registry_hits: list[dict] = []
+    for f in nix_files:
+        ast = _parse_file_or_fragment(f)
+        if ast is None:
+            continue
+        entries = nix_ast.extract_attrset_entries(ast, "profiles")
+        if not entries:
+            continue
+        has_image = any("image" in _attrset_fields(entry_set) for _, entry_set, _ in entries)
+        if not has_image:
+            continue
+        # Cite the `profiles = { ... }` binding line
+        prof_line = entries[0][2].line
+        for rb in nix_ast.resolve_bindings(ast, file=f, unwrap_mk=True, resolve_let=True):
+            if rb.path and rb.path[-1] == "profiles":
+                prof_line = rb.span.line
+                break
+        registry_hits.append({"file": str(f), "line": prof_line, "text": _line_text(f, prof_line)})
+
+    return {
+        "stylix": stylix_hits[:10],
+        "nix_colors": nix_colors_hits[:10],
+        "catppuccin": catppuccin_hits[:10],
+        "base16_refs": base16_hits[:10],
+        "profile_registry": registry_hits[:10],
     }
-    out = {name: facts_mod._grep_active(_with(nix_files, pat), pat)[:10] for name, pat in patterns.items()}
-    registries = [f for f in nix_files if re.search(r"profiles\s*=\s*\{", _text(str(f))) and re.search(r"image\s*=", _text(str(f)))]
-    out["profile_registry"] = facts_mod._grep_active(registries, r"profiles\s*=\s*\{")[:10]
-    return out
 
 
 def present(nix_files: list[Path]) -> list[str]:
@@ -115,113 +274,38 @@ def present(nix_files: list[Path]) -> list[str]:
 
 # ---- profile registries ------------------------------------------------------
 
-def _block(text: str, open_idx: int) -> tuple[str, int]:
-    """Body of the `{...}` opening at open_idx and the index past its `}`.
-    Nix strings ('' '' and " ") and # comments are skipped so braces inside them do not count."""
-    i, depth, n = open_idx, 0, len(text)
-    while i < n:
-        if text.startswith("''", i):
-            j = text.find("''", i + 2)
-            i = n if j < 0 else j + 2
+def _attrset_fields(aset: nix_ast.AttrSet) -> dict[str, str | None]:
+    """Top-level `key = value;` of one AttrSet; static string/path values are kept, others are None."""
+    out: dict[str, str | None] = {}
+    for inh in aset.inherits:
+        for seg in inh.attrs:
+            if seg.name:
+                out.setdefault(seg.name, None)
+    for b in aset.bindings:
+        names = b.path.static_names()
+        if not names:
             continue
-        c = text[i]
-        if c == '"':
-            i += 1
-            while i < n and text[i] != '"':
-                i += 2 if text[i] == "\\" else 1
-            i += 1
+        key = names[0]
+        if len(names) > 1:
+            out.setdefault(key, None)
             continue
-        if c == "#":
-            j = text.find("\n", i)
-            i = n if j < 0 else j + 1
-            continue
-        if c == "{":
-            depth += 1
-        elif c == "}":
-            depth -= 1
-            if depth == 0:
-                return text[open_idx + 1:i], i + 1
-        i += 1
-    return text[open_idx + 1:], n
-
-
-_KEY_BLOCK = re.compile(r'([A-Za-z_][A-Za-z0-9_-]*|"[^"]+")\s*=\s*(?:[A-Za-z_][A-Za-z0-9_.]*\s+)*\{')
-_KEY_VALUE = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*")
-_STRING = re.compile(r'"([^"]*)"')
-
-
-def _entries(body: str) -> list[tuple[str, str, int]]:
-    """Top-level `name = { ... }` / `name = mk { ... }` entries: (name, inner body, offset)."""
-    out: list[tuple[str, str, int]] = []
-    i, n = 0, len(body)
-    while i < n:
-        if body.startswith("''", i):
-            j = body.find("''", i + 2)
-            i = n if j < 0 else j + 2
-            continue
-        c = body[i]
-        if c == '"':
-            i += 1
-            while i < n and body[i] != '"':
-                i += 2 if body[i] == "\\" else 1
-            i += 1
-            continue
-        if c == "#":
-            j = body.find("\n", i)
-            i = n if j < 0 else j + 1
-            continue
-        m = _KEY_BLOCK.match(body, i)
-        if m:
-            inner, nxt = _block(body, m.end() - 1)
-            out.append((m.group(1).strip('"'), inner, i))
-            i = nxt
-            continue
-        if c == "{":
-            _, i = _block(body, i)
-            continue
-        i += 1
-    return out
-
-
-def _fields(inner: str) -> dict:
-    """Top-level `key = value;` of one profile block; string values are kept, others are None."""
-    out: dict = {}
-    i, n = 0, len(inner)
-    while i < n:
-        if inner.startswith("''", i):
-            j = inner.find("''", i + 2)
-            i = n if j < 0 else j + 2
-            continue
-        c = inner[i]
-        if c == '"':
-            i += 1
-            while i < n and inner[i] != '"':
-                i += 2 if inner[i] == "\\" else 1
-            i += 1
-            continue
-        if c == "#":
-            j = inner.find("\n", i)
-            i = n if j < 0 else j + 1
-            continue
-        if c == "{":
-            _, i = _block(inner, i)
-            continue
-        m = _KEY_VALUE.match(inner, i)
-        if m:
-            s = _STRING.match(inner, m.end())
-            out.setdefault(m.group(1), s.group(1) if s else None)
-            i = s.end() if s else m.end()
-            continue
-        i += 1
+        val = nix_ast.as_str(b.value)
+        if val is None:
+            unwrapped = nix_ast.unwrap_value(b.value)
+            if isinstance(unwrapped, nix_ast.PathLit):
+                val = unwrapped.raw
+        out.setdefault(key, val)
     return out
 
 
 def current_name(nix_files: list[Path]) -> str | None:
-    """The selected profile: a plain identifier, so a shell snippet's regex in a string does not win."""
-    for f in _with(nix_files, r'profileName\s*=\s*"'):
-        for m in re.finditer(r'profileName\s*=\s*"([^"]+)"', _text(str(f))):
-            if re.fullmatch(r"[A-Za-z0-9_.-]+", m.group(1)):
-                return m.group(1)
+    """The selected profile: a plain identifier from an active `profileName` binding."""
+    for f in nix_files:
+        for rb in _file_bindings(f):
+            if rb.path and rb.path[-1] == "profileName":
+                val = nix_ast.as_str(rb.value)
+                if val and _PROFILE_NAME_RE.fullmatch(val):
+                    return val
     return None
 
 
@@ -241,20 +325,22 @@ def profiles(nix_files: list[Path], roots: list[Path]) -> list[dict]:
     assets = _asset_names(roots)
     current = current_name(nix_files)
     out: list[dict] = []
-    for f in _with(nix_files, r"profiles\s*=\s*\{"):
-        text = _text(str(f))
-        m = re.search(r"profiles\s*=\s*\{", text)
-        if not m or not re.search(r"image\s*=", text):
+    for f in nix_files:
+        ast = _parse_file_or_fragment(f)
+        if ast is None:
             continue
-        body, _ = _block(text, m.end() - 1)
-        base = m.end() - 1 + 1
-        for name, inner, off in _entries(body):
-            fields = _fields(inner)
+        entries = nix_ast.extract_attrset_entries(ast, "profiles")
+        if not entries:
+            continue
+        parsed_entries = [(name, _attrset_fields(entry_set), sp) for name, entry_set, sp in entries]
+        if not any("image" in fields for _, fields, _ in parsed_entries):
+            continue
+        for name, fields, sp in parsed_entries:
             image = fields.get("image")
             out.append({
                 "name": name,
                 "file": str(f),
-                "line": text[:base + off].count("\n") + 1,
+                "line": sp.line,
                 "image": image,
                 "image_exists": (Path(image).name in assets) if image else None,
                 "title": fields.get("title") or (fields.get("name") if fields.get("name") != name else None),
@@ -277,9 +363,72 @@ def _hex(value: str) -> str | None:
     return "#" + m.group(1).lower() if m else None
 
 
-def palette(cfg: nix.Config, generation: Path | None = None) -> dict | None:
+def _eval_aesthetics(cfg: nix.Config) -> dict[str, Any] | None:
+    """Optional single-shot `nix_graph.eval_aesthetics_probe` for HM configs."""
+    if not cfg.hm_attr:
+        return None
+    hm_config_attr = f"{cfg.flake_dir}#homeConfigurations.{nix_ast.quote_attr(cfg.hm_attr)}"
+    surface_options = {
+        k: s["options"]
+        for k, s in SURFACES.items()
+        if s.get("options")
+    }
+    stylix_targets = {
+        k: s["stylix"]
+        for k, s in SURFACES.items()
+        if s.get("stylix")
+    }
+    return nix_graph.eval_aesthetics_probe(
+        cfg.flake_dir,
+        hm_config_attr,
+        surface_options,
+        stylix_targets,
+        nix_args=cfg.nix_args(),
+    )
+
+
+def _palette_from_ast(nix_files: list[Path]) -> dict[str, str] | None:
+    """Extract a colour palette attrset (`colorScheme.palette`, `palette`, `base16Scheme`) via AST."""
+    palette_suffixes = (("colorScheme", "palette"), ("palette",), ("base16Scheme",))
+    for f in nix_files:
+        bindings = _file_bindings(f)
+        if not bindings:
+            continue
+        # 1. Direct attrset binding (`base16Scheme = { base00 = "..."; };` or wrapped in mkDefault/mkIf)
+        for rb in bindings:
+            if any(len(rb.path) >= len(sfx) and rb.path[-len(sfx):] == sfx for sfx in palette_suffixes):
+                unwrapped = nix_ast.unwrap_value(rb.value)
+                if isinstance(unwrapped, nix_ast.AttrSet):
+                    fields = _attrset_fields(unwrapped)
+                    out = {k: h for k, v in fields.items() if isinstance(v, str) and (h := _hex(v))}
+                    if out:
+                        return out
+        # 2. Dotted leaf bindings (`colorScheme.palette.base00 = "3C1F3E";`)
+        grouped: dict[tuple[str, ...], dict[str, str]] = {}
+        for rb in bindings:
+            if len(rb.path) < 2:
+                continue
+            parent, leaf = rb.path[:-1], rb.path[-1]
+            if any(len(parent) >= len(sfx) and parent[-len(sfx):] == sfx for sfx in palette_suffixes):
+                val = nix_ast.as_str(rb.value)
+                if val and (h := _hex(val)):
+                    grouped.setdefault(parent, {})[leaf] = h
+        for out in grouped.values():
+            if out:
+                return out
+    return None
+
+
+def palette(
+    cfg: nix.Config,
+    generation: Path | None = None,
+    *,
+    use_eval: bool = False,
+    eval_probe: dict[str, Any] | None = None,
+) -> dict | None:
     """The colours the theming engine actually wrote: stylix's palette.json (in a built generation
-    or in $HOME), else a colour-scheme attrset in the configuration. None when there is no such source."""
+    or in $HOME), else optional `nix_graph.eval_aesthetics_probe()`, else a colour-scheme attrset
+    parsed from the configuration via `nix_ast`. None when there is no such source."""
     rel = ".config/stylix/palette.json"
     for p in ([Path(generation) / "home-files" / rel] if generation else []) + [Path.home() / rel]:
         if not p.exists():
@@ -289,20 +438,20 @@ def palette(cfg: nix.Config, generation: Path | None = None) -> dict | None:
         except (OSError, ValueError):
             continue
         if isinstance(data, dict):
-            out = {k: _hex(v) for k, v in data.items() if isinstance(v, str) and _hex(v)}
+            out = {k: h for k, v in data.items() if isinstance(v, str) and (h := _hex(v))}
             if out:
                 return out
-    for root in cfg.config_repos:
-        for f in facts_mod._nix_files(root):
-            text = _text(str(f))
-            m = re.search(r"(colorScheme\.palette|palette|base16Scheme)\s*=\s*\{", text)
-            if not m:
-                continue
-            body, _ = _block(text, m.end() - 1)
-            out = {k: _hex(v) for k, v in _fields(body).items() if isinstance(v, str) and _hex(v)}
-            if out:
-                return out
-    return None
+
+    probe = eval_probe
+    if probe is None and use_eval:
+        probe = _eval_aesthetics(cfg)
+    if isinstance(probe, dict) and isinstance(probe.get("palette"), dict):
+        out = {k: h for k, v in probe["palette"].items() if isinstance(v, str) and (h := _hex(v))}
+        if out:
+            return out
+
+    nix_files = [f for root in cfg.config_repos for f in facts_mod._nix_files(root)]
+    return _palette_from_ast(nix_files)
 
 
 # ---- generated surfaces -------------------------------------------------------
@@ -371,22 +520,76 @@ def scan_surface(path: Path, palette: dict | None) -> dict | None:
 
 # ---- static status ------------------------------------------------------------
 
-def static_status(surface: dict, nix_files: list[Path]) -> str:
+def _collect_let_bindings(ast: nix_ast.Expr) -> dict[str, list[nix_ast.Expr]]:
+    """Map local `let` binding names to their RHS expressions for scoped theme-ref lookups."""
+    out: dict[str, list[nix_ast.Expr]] = {}
+    for node in nix_ast.walk(ast):
+        if isinstance(node, nix_ast.LetExpr):
+            for b in node.bindings:
+                names = b.path.static_names()
+                if names and len(names) == 1:
+                    out.setdefault(names[0], []).append(b.value)
+    return out
+
+
+def _surface_subtrees(ast: nix_ast.Expr, file: Path, prefixes: list[tuple[str, ...]]) -> list[nix_ast.Expr]:
+    """Return AST value subtrees belonging to a surface's bindings (plus referenced `let` values)."""
+    rbs = nix_ast.resolve_bindings(ast, file=file, unwrap_mk=True, resolve_let=True)
+    matched = [rb for rb in rbs if any(_path_has_prefix(rb.path, pfx) for pfx in prefixes)]
+    if not matched:
+        return []
+    subtrees: list[nix_ast.Expr] = [rb.value for rb in matched]
+    let_map = _collect_let_bindings(ast)
+    if let_map:
+        referenced: set[str] = set()
+        for expr in list(subtrees):
+            for node in nix_ast.walk(expr):
+                if isinstance(node, nix_ast.Ident) and node.name in let_map:
+                    referenced.add(node.name)
+        for name in referenced:
+            subtrees.extend(let_map[name])
+    return subtrees
+
+
+def static_status(
+    surface: dict,
+    nix_files: list[Path],
+    *,
+    eval_probe: dict[str, Any] | None = None,
+    surface_key: str | None = None,
+) -> str:
     """What the configuration itself says about this surface: themed | hardcoded | unknown."""
+    if isinstance(eval_probe, dict) and surface_key:
+        targets_map = eval_probe.get("stylix_targets")
+        if isinstance(targets_map, dict) and targets_map.get(surface_key) is True:
+            return "themed"
+
     target = surface.get("stylix")
     if target:
-        pat = r"stylix\.targets\.%s\.enable\s*=\s*true" % re.escape(target)
-        if facts_mod._grep_active(_with(nix_files, pat), pat):
-            return "themed"
-    option = surface.get("option")
-    if not option:
+        stylix_opt = f"stylix.targets.{target}"
+        for f in nix_files:
+            ast = _parse_file_or_fragment(f)
+            if ast is None:
+                continue
+            enabled = nix_ast.extract_enabled_options(ast, file=f)
+            if any(e["option"] == stylix_opt for e in enabled):
+                return "themed"
+
+    prefixes = _surface_option_paths(surface)
+    if not prefixes:
         return "unknown"
-    own = _with(nix_files, r"(?<![A-Za-z0-9_])(%s)\b" % option)
-    if not own:
+
+    own_subtrees: list[nix_ast.Expr] = []
+    for f in nix_files:
+        ast = _parse_file_or_fragment(f)
+        if ast is None:
+            continue
+        own_subtrees.extend(_surface_subtrees(ast, f, prefixes))
+    if not own_subtrees:
         return "unknown"
-    if facts_mod._grep_active(own, THEME_REF):
+    if any(_has_theme_ref(expr) for expr in own_subtrees):
         return "themed"
-    if facts_mod._grep_active(own, NIX_HEX):
+    if any(_has_nix_hex(expr) for expr in own_subtrees):
         return "hardcoded"
     return "unknown"
 
@@ -402,19 +605,58 @@ def all_surfaces(docs_dir: Path | None) -> dict:
             paths = out[key]["paths"] + ([rel] if rel not in out[key]["paths"] else [])
             out[key] = dict(out[key], paths=paths)
         else:
-            out[key] = {"label": label, "option": None, "paths": [rel], "stylix": None, "from_docs": True}
+            out[key] = {"label": label, "options": None, "paths": [rel], "stylix": None, "from_docs": True}
     return out
 
 
-def _enabled(surface: dict, nix_files: list[Path], options: set[str]) -> bool:
-    option = surface.get("option")
-    if option is None:
+def _enabled(
+    surface: dict,
+    nix_files: list[Path],
+    options: set[str],
+    *,
+    eval_probe: dict[str, Any] | None = None,
+    surface_key: str | None = None,
+) -> bool:
+    prefixes = _surface_option_paths(surface)
+    if prefixes is None:
         return True  # declared by the user in MAINTENANCE.md
-    if any(re.fullmatch(option, o) for o in options):
-        return True
-    for pat in (r"(?<![A-Za-z0-9_])(%s)\.enable\s*=\s*true" % option, r"(?<![A-Za-z0-9_])(%s)\s*=\s*\{" % option):
-        if facts_mod._grep_active(_with(nix_files, pat), pat):
+    if isinstance(eval_probe, dict) and surface_key:
+        enabled_map = eval_probe.get("enabled_surfaces")
+        if isinstance(enabled_map, dict) and enabled_map.get(surface_key) is True:
             return True
+
+    # Check AST bindings across nix_files per option prefix, respecting explicit `enable = false`.
+    prefix_enable: dict[tuple[str, ...], bool | None] = {pfx: None for pfx in prefixes}
+    prefix_configured: dict[tuple[str, ...], bool] = {pfx: False for pfx in prefixes}
+
+    for f in nix_files:
+        for rb in _file_bindings(f):
+            for pfx in prefixes:
+                if rb.path == pfx + ("enable",):
+                    bval = nix_ast.as_bool(rb.value)
+                    if bval is not None:
+                        prefix_enable[pfx] = bval
+                elif rb.path == pfx:
+                    if nix_ast.as_bool(rb.value) is not False:
+                        prefix_configured[pfx] = True
+                elif _path_has_prefix(rb.path, pfx):
+                    prefix_configured[pfx] = True
+
+    for pfx in prefixes:
+        state = prefix_enable[pfx]
+        if state is True:
+            return True
+        if state is False:
+            continue
+        if prefix_configured[pfx]:
+            return True
+
+    # Check pre-mined enabled option names (respecting explicit disable in nix_files)
+    for opt in options:
+        segs = tuple(nix_graph.parse_option_path(opt))
+        for pfx in prefixes:
+            if segs == pfx and prefix_enable[pfx] is not False:
+                return True
     return False
 
 
@@ -425,7 +667,13 @@ def _generated_paths(base: Path, rels: list[str]) -> list[Path]:
     return out
 
 
-def report(cfg: nix.Config, fx: dict | None = None, generation: Path | None = None) -> dict:
+def report(
+    cfg: nix.Config,
+    fx: dict | None = None,
+    generation: Path | None = None,
+    *,
+    use_eval: bool = False,
+) -> dict:
     """Everything: theming frameworks, profile registry, palette, and every enabled surface's drift.
     `generated` is the list of scans for the surface's generated files (None when nothing exists)."""
     roots = cfg.config_repos
@@ -433,20 +681,21 @@ def report(cfg: nix.Config, fx: dict | None = None, generation: Path | None = No
     nix_files = facts_mod.reachable(cfg.flake_dir, ("flake.nix", "configuration.nix", "darwin-configuration.nix"))
     if cfg.hm_dir and cfg.hm_dir != cfg.flake_dir:
         nix_files = nix_files + facts_mod.reachable(cfg.hm_dir, ("home.nix", "flake.nix"))
-    pal = palette(cfg, generation)
+    eval_probe = _eval_aesthetics(cfg) if use_eval else None
+    pal = palette(cfg, generation, use_eval=use_eval, eval_probe=eval_probe)
     profs = profiles(nix_files, roots)
     options = {e["option"] for scope in (fx or {}).get("enabled", {}).values() for e in scope}
     base = (Path(generation) / "home-files") if generation else Path.home()
     surfaces = []
     for key, surface in all_surfaces(cfg.docs_dir).items():
-        if not _enabled(surface, nix_files, options):
+        if not _enabled(surface, nix_files, options, eval_probe=eval_probe, surface_key=key):
             continue
         scans = [s for s in (scan_surface(p, pal) for p in _generated_paths(base, surface["paths"])) if s]
         verdict = "not_generated" if not scans else ("drift" if any(s["foreign_unique"] for s in scans) else "consistent")
         surfaces.append({
             "key": key,
             "label": surface["label"],
-            "static": static_status(surface, nix_files),
+            "static": static_status(surface, nix_files, eval_probe=eval_probe, surface_key=key),
             "generated": scans or None,
             "verdict": verdict,
         })

@@ -1,4 +1,4 @@
-"""Discovery of the flake, host, home-manager, platform commands, and lock inputs."""
+"""Discovery of the flake, host, home-manager, fleet targets, platform commands, and lock inputs."""
 
 from __future__ import annotations
 
@@ -12,8 +12,15 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Sequence
+
+from . import darwin, fleet as fleet_mod, nix_ast, nix_graph
 
 ROOT_CHANNELS = "/nix/var/nix/profiles/per-user/root/channels"
+
+# Re-exported from fleet.py so callers can import from ihc.nix without cycles.
+local_system = fleet_mod.local_system
+extra_platforms = fleet_mod.extra_platforms
 
 
 @dataclass
@@ -41,26 +48,37 @@ class Config:
     hostname: str
     user: str
     docs_dir: Path
+    targets: list[fleet_mod.Target] = field(default_factory=list)
+    fleet_mode: bool = False
+    local_system: str | None = None
 
     # ---- attribute paths -------------------------------------------------
     @property
     def system_attr(self) -> str | None:
         if self.platform == "nixos" and self.host_attr:
-            return "%s#nixosConfigurations.%s.config.system.build.toplevel" % (self.flake_dir, self.host_attr)
+            return "%s#nixosConfigurations.%s.config.system.build.toplevel" % (
+                self.flake_dir,
+                nix_ast.quote_attr(self.host_attr),
+            )
         if self.platform == "darwin" and self.host_attr:
-            return "%s#darwinConfigurations.%s.system" % (self.flake_dir, self.host_attr)
+            return "%s#darwinConfigurations.%s.system" % (
+                self.flake_dir,
+                nix_ast.quote_attr(self.host_attr),
+            )
         return None
 
     @property
     def hm_attr_path(self) -> str | None:
         if not self.hm_attr:
             return None
-        name = self.hm_attr if re.fullmatch(r"[A-Za-z0-9_-]+", self.hm_attr) else '"%s"' % self.hm_attr
-        return "%s#homeConfigurations.%s.activationPackage" % (self.flake_dir, name)
+        return "%s#homeConfigurations.%s.activationPackage" % (
+            self.flake_dir,
+            nix_ast.quote_attr(self.hm_attr),
+        )
 
     @property
     def system_profile(self) -> Path:
-        return Path("/nix/var/nix/profiles/system")
+        return darwin.SYSTEM_PROFILE
 
     @property
     def hm_profile(self) -> Path:
@@ -75,6 +93,39 @@ class Config:
         if self.hm_dir and self.hm_dir.resolve() != self.flake_dir.resolve() and not str(self.hm_dir.resolve()).startswith(str(self.flake_dir.resolve()) + "/"):
             repos.append(self.hm_dir)
         return repos
+
+    def resolved_targets(self, target_filter: str = "all") -> list[fleet_mod.Target]:
+        """Return selected fleet targets, synthesizing local targets from legacy fields when empty."""
+        if self.targets:
+            return fleet_mod._filter_by_target_kind(self.targets, target_filter)
+        synthesized: list[fleet_mod.Target] = []
+        if self.platform in ("nixos", "darwin") and self.host_attr:
+            synthesized.append(
+                fleet_mod.Target(
+                    name=self.host_attr,
+                    kind=self.platform,  # type: ignore[arg-type]
+                    flake_dir=self.flake_dir,
+                    system=self.local_system,
+                    local=True,
+                    capability="activate",
+                    profile=self.system_profile,
+                    docs_dir=self.docs_dir,
+                )
+            )
+        if self.hm_attr:
+            synthesized.append(
+                fleet_mod.Target(
+                    name=self.hm_attr,
+                    kind="home-manager",
+                    flake_dir=self.flake_dir,
+                    system=self.local_system,
+                    local=True,
+                    capability="activate",
+                    profile=self.hm_profile,
+                    docs_dir=self.docs_dir,
+                )
+            )
+        return fleet_mod._filter_by_target_kind(synthesized, target_filter)
 
     def nix_args(self) -> list[str]:
         args = ["--impure"] if self.impure else []
@@ -101,7 +152,11 @@ class Config:
 def detect_platform() -> str:
     if Path("/etc/NIXOS").exists() or Path("/run/current-system/nixos-version").exists():
         return "nixos"
-    if Path("/run/current-system/darwin-version").exists() or shutil.which("darwin-rebuild"):
+    if (
+        Path("/run/current-system/darwin-version").exists()
+        or Path("/run/current-system/sw/bin/darwin-rebuild").exists()
+        or shutil.which("darwin-rebuild")
+    ):
         return "darwin"
     return "hm-only"
 
@@ -122,19 +177,15 @@ def default_flake_dir(platform: str) -> Path | None:
     return None
 
 
-# ---- flake.nix parsing ------------------------------------------------------
+# ---- flake.nix AST parsing --------------------------------------------------
 
 def _attr_names(text: str, container: str) -> list[str]:
-    names = re.findall(r'%s\.("?)([^"\s=.]+)\1\s*=' % container, text)
-    names = [n for _, n in names]
-    m = re.search(r'%s\s*=\s*\{(.*?)\n\s*\};' % container, text, re.S)
-    if m:
-        names += [n for _, n in re.findall(r'\n\s*("?)([^"\s=]+)\1\s*=\s*', m.group(1))]
-    seen: list[str] = []
-    for n in names:
-        if n not in seen:
-            seen.append(n)
-    return seen
+    """Extract configuration names inside `container` from `flake.nix` text via real Nix AST."""
+    expr, _ = nix_ast.parse_tolerant(text, filename="flake.nix")
+    if expr is None:
+        return []
+    spec = nix_ast.extract_flake_outputs(expr)
+    return list(spec.containers.get(container, ()))
 
 
 def pick_host(names: list[str], hostname: str) -> str | None:
@@ -158,53 +209,189 @@ def pick_hm(names: list[str], user: str, hostname: str) -> str | None:
     return names[0]
 
 
+def _scan_nix_files(flake_dir: Path) -> list[Path]:
+    """Candidate .nix files under flake_dir (top-level, modules/, hosts/, plus reachable imports)."""
+    if not flake_dir.exists():
+        return []
+    seen: list[Path] = []
+    seen_set: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        rp = p.resolve()
+        if rp not in seen_set and p.is_file() and p.suffix == ".nix":
+            seen_set.add(rp)
+            seen.append(p)
+
+    for p in sorted(flake_dir.glob("*.nix")):
+        _add(p)
+    for sub in ("modules", "hosts"):
+        d = flake_dir / sub
+        if d.is_dir():
+            for p in sorted(d.rglob("*.nix")):
+                if not any(part in (".git", "result", "node_modules", ".omc", ".remember") for part in p.parts):
+                    _add(p)
+
+    # Also follow relative AST path refs from discovered files inside flake_dir
+    root_res = flake_dir.resolve()
+    i = 0
+    while i < len(seen):
+        cur = seen[i]
+        i += 1
+        ast = nix_ast.parse_file(cur)
+        if ast is None:
+            continue
+        for lit, resolved in nix_ast.extract_path_refs(ast, base_dir=cur.parent):
+            if lit.kind != "relative":
+                continue
+            cand = resolved / "default.nix" if resolved.is_dir() else resolved
+            try:
+                cand.relative_to(root_res)
+            except ValueError:
+                continue
+            if cand.is_file() and cand.suffix == ".nix":
+                _add(cand)
+    return seen
+
+
 def impure_requirements(flake_dir: Path) -> tuple[list[str], list[str]]:
-    """Why `nix eval` needs --impure / -I for this tree. Mined from the .nix sources."""
+    """Why `nix eval` needs --impure / -I for this tree. Mined via real Nix AST."""
     reasons: list[str] = []
     nix_path: list[str] = []
-    files = list(flake_dir.glob("*.nix")) + list((flake_dir / "modules").glob("*.nix")) if flake_dir.exists() else []
-    for f in files:
-        try:
-            text = f.read_text(errors="replace")
-        except OSError:
+    root_res = flake_dir.resolve() if flake_dir.exists() else flake_dir
+    for f in _scan_nix_files(flake_dir):
+        ast = nix_ast.parse_file(f)
+        if ast is None:
             continue
-        for i, line in enumerate(text.splitlines(), 1):
-            s = line.split("#", 1)[0]
-            if re.search(r"(^\s*|import\s+)<[A-Za-z0-9_-]+(/[^>]*)?>", s):
-                reasons.append("%s:%d channel import %s" % (f.name, i, s.strip()))
-            if "fetchTarball" in s and "sha256" not in text[max(0, text.find(s) - 200): text.find(s) + 300]:
-                reasons.append("%s:%d builtins.fetchTarball without hash" % (f.name, i))
-            if re.search(r"copySystemConfiguration\s*=\s*true", s):
-                reasons.append("%s:%d system.copySystemConfiguration needs <nixos-config>" % (f.name, i))
-                nix_path.append("nixos-config=%s" % (flake_dir / "configuration.nix"))
-            if f.name == "flake.nix" and re.search(r'^\s*/(home|Users)/[^\s;"]+\.nix\s*$', s):
-                reasons.append("%s:%d absolute path module %s" % (f.name, i, s.strip()))
+        for sp in nix_ast.extract_search_paths(ast):
+            reasons.append("%s:%d channel import %s" % (f.name, sp.span.line, sp.raw))
+        for call in nix_ast.extract_fetch_calls(ast):
+            if call.kind == "fetchTarball" and not call.has_hash:
+                reasons.append("%s:%d builtins.fetchTarball without hash" % (f.name, call.span.line))
+        for rb in nix_ast.resolve_bindings(ast, file=f, unwrap_mk=True, resolve_let=True):
+            if rb.path == ("system", "copySystemConfiguration") and nix_ast.as_bool(rb.value) is True:
+                reasons.append("%s:%d system.copySystemConfiguration needs <nixos-config>" % (f.name, rb.span.line))
+                entry = "nixos-config=%s" % (flake_dir / "configuration.nix")
+                if entry not in nix_path:
+                    nix_path.append(entry)
+        if f.name == "flake.nix":
+            for node in nix_ast.walk(ast):
+                if isinstance(node, nix_ast.PathLit) and node.kind == "absolute" and node.raw.endswith(".nix"):
+                    if node.raw.startswith("/nix/store/"):
+                        continue
+                    try:
+                        Path(node.raw).resolve().relative_to(root_res)
+                        inside = True
+                    except ValueError:
+                        inside = False
+                    if node.raw.startswith(("/home/", "/Users/")) or not inside:
+                        reasons.append("%s:%d absolute path module %s" % (f.name, node.span.line, node.raw))
     return reasons, nix_path
 
 
-def discover(flake_dir: Path | None = None) -> Config:
+def discover(
+    flake_dir: Path | None = None,
+    *,
+    fleet: bool | None = None,
+    hosts: Sequence[str] | str | None = None,
+    use_eval: bool = False,
+) -> Config:
     platform = detect_platform()
     hostname = socket.gethostname().split(".")[0]
     user = os.environ.get("USER") or os.environ.get("LOGNAME") or "root"
     fd = Path(flake_dir).expanduser() if flake_dir else default_flake_dir(platform)
     if fd is None:
         raise SystemExit("ihc: no flake.nix found; set IHC_FLAKE=/path/to/flake")
-    text = (fd / "flake.nix").read_text(errors="replace") if (fd / "flake.nix").exists() else ""
+
+    flake_file = fd / "flake.nix"
+    flake_ast = nix_ast.parse_file(flake_file) if flake_file.exists() else None
+    out_spec = nix_ast.extract_flake_outputs(flake_ast) if flake_ast is not None else None
+
+    reasons, nix_path = impure_requirements(fd)
+    impure = bool(reasons)
+    docs_dir = Path(os.environ.get("IHC_DOCS_DIR", str(fd))).expanduser()
+    hm_attr_env = os.environ.get("IHC_HM_ATTR")
+
+    nix_args = (["--impure"] if impure else []) + [a for entry in nix_path for a in ("-I", entry)]
+    manifest = fleet_mod.load_fleet_manifest(fd)
+    xdg_hm = Path(os.environ.get("XDG_STATE_HOME", "~/.local/state")).expanduser() / "nix/profiles/home-manager"
+    hm_prof = xdg_hm if xdg_hm.exists() else Path("/nix/var/nix/profiles/per-user/%s/home-manager" % user)
+    host_sys = fleet_mod.local_system()
+
+    all_targets = fleet_mod.discover_fleet(
+        fd,
+        platform=platform,
+        hostname=hostname,
+        user=user,
+        hm_attr_env=hm_attr_env,
+        nix_args=nix_args,
+        use_eval=use_eval,
+        resolve_systems=use_eval,
+        host_system=host_sys,
+        hm_profile=hm_prof,
+        system_profile=darwin.SYSTEM_PROFILE,
+        docs_dir=docs_dir,
+        manifest=manifest,
+    )
+    selected_targets, fleet_mode = fleet_mod.select_targets(
+        all_targets,
+        fleet=fleet,
+        hosts=hosts,
+        local_platform=platform,
+        hostname=hostname,
+        user=user,
+        hm_attr_env=hm_attr_env,
+        manifest=manifest,
+        host_system=host_sys,
+    )
+
     container = "darwinConfigurations" if platform == "darwin" else "nixosConfigurations"
-    host_attr = pick_host(_attr_names(text, container), hostname) if platform != "hm-only" else None
-    hm_attr = os.environ.get("IHC_HM_ATTR") or pick_hm(_attr_names(text, "homeConfigurations"), user, hostname)
-    hm_dir = None
-    m = re.search(r'^\s*(/(?:home|Users)/[^\s;"]+\.nix)\s*$', text, re.M)
-    if m:
-        hm_dir = Path(m.group(1)).parent
+    local_sys_target = next((t for t in selected_targets if t.is_system and t.local), None) or next(
+        (t for t in selected_targets if t.is_system), None
+    )
+    local_hm_target = next((t for t in selected_targets if t.is_hm and t.local), None) or next(
+        (t for t in selected_targets if t.is_hm), None
+    )
+
+    if local_sys_target is not None:
+        host_attr: str | None = local_sys_target.name
+    elif platform != "hm-only" and out_spec is not None:
+        host_attr = pick_host(list(out_spec.containers.get(container, ())), hostname)
+    else:
+        host_attr = None
+
+    if hm_attr_env:
+        hm_attr: str | None = hm_attr_env
+    elif local_hm_target is not None:
+        hm_attr = local_hm_target.name
+    elif out_spec is not None:
+        hm_attr = pick_hm(list(out_spec.containers.get("homeConfigurations", ())), user, hostname)
+    else:
+        hm_attr = None
+
+    hm_dir: Path | None = None
+    if out_spec and out_spec.hm_paths:
+        hm_dir = out_spec.hm_paths[0].parent
     elif hm_attr:
         hm_dir = fd
     elif Path("~/.config/home-manager/home.nix").expanduser().exists():
         hm_dir = Path("~/.config/home-manager").expanduser()
-    reasons, nix_path = impure_requirements(fd)
-    impure = bool(reasons)
-    docs_dir = Path(os.environ.get("IHC_DOCS_DIR", str(fd))).expanduser()
-    return Config(platform, fd, host_attr, hm_attr, hm_dir, impure, reasons, nix_path, hostname, user, docs_dir)
+
+    return Config(
+        platform=platform,
+        flake_dir=fd,
+        host_attr=host_attr,
+        hm_attr=hm_attr,
+        hm_dir=hm_dir,
+        impure=impure,
+        impure_reasons=reasons,
+        nix_path_extra=nix_path,
+        hostname=hostname,
+        user=user,
+        docs_dir=docs_dir,
+        targets=selected_targets,
+        fleet_mode=fleet_mode,
+        local_system=host_sys,
+    )
 
 
 # ---- lock file ------------------------------------------------------------
@@ -213,38 +400,27 @@ def lock_inputs(flake_dir: Path) -> list[Input]:
     lock = flake_dir / "flake.lock"
     if not lock.exists():
         return []
-    data = json.loads(lock.read_text())
-    nodes = data.get("nodes", {})
-    root = nodes.get(data.get("root", "root"), {})
-    text = (flake_dir / "flake.nix").read_text(errors="replace") if (flake_dir / "flake.nix").exists() else ""
+    meta = nix_graph.flake_metadata(flake_dir, allow_cli=False)
+    if meta is None:
+        return []
     out: list[Input] = []
-    for name, node_name in sorted(root.get("inputs", {}).items()):
-        if not isinstance(node_name, str):
+    for name, node_key in sorted(meta.root_inputs.items()):
+        node = meta.nodes.get(node_key)
+        if node is None:
             continue
-        node = nodes.get(node_name, {})
-        locked = node.get("locked", {})
-        typ = locked.get("type", "?")
-        if typ in ("github", "gitlab", "sourcehut"):
-            ref = "%s/%s" % (locked.get("owner"), locked.get("repo"))
-        elif typ == "path":
-            ref = locked.get("path", "")
-        else:
-            ref = locked.get("url") or locked.get("path") or ""
-        lm = locked.get("lastModified")
-        date = datetime.fromtimestamp(lm, tz=timezone.utc).strftime("%Y-%m-%d") if lm else None
-        url = _input_url(text, name)
-        pinned = bool(url and (re.search(r"[?&]rev=", url) or re.search(r"/[0-9a-f]{40}(\b|$)", url)))
-        local = typ == "path" or (url or "").startswith(("path:", "git+file:")) or ref.startswith("/")
-        out.append(Input(name, typ, ref, locked.get("rev"), date, local, pinned, url))
+        out.append(
+            Input(
+                name=name,
+                type=node.locked_type,
+                ref=node.ref,
+                rev=node.rev,
+                last_modified=node.last_modified,
+                local=node.local,
+                pinned=node.pinned,
+                url=node.url,
+            )
+        )
     return out
-
-
-def _input_url(flake_text: str, name: str) -> str | None:
-    m = re.search(r'\b%s\.url\s*=\s*"([^"]+)"' % re.escape(name), flake_text)
-    if m:
-        return m.group(1)
-    m = re.search(r'\b%s\s*=\s*\{[^}]*?url\s*=\s*"([^"]+)"' % re.escape(name), flake_text, re.S)
-    return m.group(1) if m else None
 
 
 # ---- profiles / generations -------------------------------------------------
@@ -262,8 +438,7 @@ def generations(profile: Path) -> list[Path]:
 
 
 def current_system() -> Path | None:
-    p = Path("/run/current-system")
-    return p.resolve() if p.exists() else None
+    return darwin.current_system(Path("/run/current-system"), darwin.SYSTEM_PROFILE)
 
 
 def booted_system() -> Path | None:
@@ -333,13 +508,32 @@ def deletable_system_generations(profile: Path, keep_days: int, *, now: float | 
 
 
 def store_path_date(path: Path) -> datetime | None:
-    """Date of a nixos system from its nixos-version file (e.g. 26.11.20260804.e72e4f2)."""
+    """Date of a NixOS or nix-darwin system from its version file (e.g. 26.11.20260804.e72e4f2)."""
+    texts: list[str] = []
     for f in ("nixos-version", "darwin-version"):
         vp = path / f
         if vp.exists():
-            m = re.search(r"\.(\d{8})\.", vp.read_text())
-            if m:
+            try:
+                texts.append(vp.read_text(errors="replace"))
+            except OSError:
+                pass
+    if not texts:
+        dv = darwin.darwin_version(path)
+        if dv:
+            texts.append(dv)
+    for text in texts:
+        m = re.search(r"\.(\d{8})\.", text)
+        if m:
+            try:
                 return datetime.strptime(m.group(1), "%Y%m%d").replace(tzinfo=timezone.utc)
+            except ValueError:
+                pass
+        m_iso = re.search(r"(\d{4}-\d{2}-\d{2})", text)
+        if m_iso:
+            try:
+                return datetime.strptime(m_iso.group(1), "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            except ValueError:
+                pass
     return None
 
 
@@ -357,11 +551,8 @@ def nix_json(argv: list[str], env: dict | None = None, cwd: Path | None = None) 
 
 
 def closure_size(path: Path) -> int | None:
-    data = nix_json(["nix", "path-info", "-S", "--json", str(path)])
-    if isinstance(data, list) and data:
-        return data[0].get("closureSize")
-    if isinstance(data, dict):
-        for v in data.values():
-            if isinstance(v, dict) and "closureSize" in v:
-                return v["closureSize"]
+    info = nix_graph.path_info([path], closure_size=True)
+    for rec in info.values():
+        if rec.closure_size is not None:
+            return rec.closure_size
     return None

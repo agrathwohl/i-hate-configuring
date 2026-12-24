@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import resource
 import shutil
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import aesthetics, docs, nix, security
+from . import aesthetics, darwin, docs, fleet, nix, nix_ast, nix_graph, security
 from .store import ledger_top
 
 SECRET_PATTERNS = [
@@ -25,6 +27,9 @@ SECRET_PATTERNS = [
     ("private-key", re.compile(r"-----BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY")),
 ]
 SECRET_FILENAMES = re.compile(r"(password|passwd|secret|token|\.env$|\.key$|\.pem$|credentials)", re.I)
+_SECRET_KEY_RE = re.compile(r"(api[_-]?key|apikey|password|passwd|token|secret|client_secret)", re.I)
+_SAFE_KEY_RE = re.compile(r"(file|path)", re.I)
+_SAFE_VALUE_RE = re.compile(r"(sops|age|\$\{|config\.|environment\.|path|File)")
 
 # option -> (replacement, note). Names still present in a config are lint findings, not errors.
 RENAMED_OPTIONS = {
@@ -37,7 +42,10 @@ RENAMED_OPTIONS = {
 
 MAINTENANCE_TIMER_RE = re.compile(r"(nix|nixos|upgrade|hm-|home-manager|nh-clean|gc|optimise|fstrim|ihc)", re.I)
 # Restarting these classes of units disrupts sessions or state on any host; the host's own list lives in MAINTENANCE.md.
-GUARDED_UNIT_PATTERNS = [r"display-manager", r"greetd", r"sddm", r"gdm", r"docker", r"podman", r"containerd", r"libvirtd", r"postgresql", r"mysql", r"mariadb", r"redis", r"pipewire", r"pulseaudio", r"jack"]
+GUARDED_UNIT_PATTERNS = [
+    r"display-manager", r"greetd", r"sddm", r"gdm", r"docker", r"podman", r"containerd",
+    r"libvirtd", r"postgresql", r"mysql", r"mariadb", r"redis", r"pipewire", r"pulseaudio", r"jack",
+]
 
 
 def _nix_files(root: Path) -> list[Path]:
@@ -52,107 +60,86 @@ def _nix_files(root: Path) -> list[Path]:
 
 
 def reachable(root: Path, entry_names: tuple[str, ...]) -> list[Path]:
-    """Files reachable from entry points via relative imports (./x.nix, ./dir, dir/default.nix)."""
+    """Files reachable from entry points via AST relative path references (./x.nix, ./dir, dir/default.nix)."""
     if not root or not root.exists():
         return []
-    root = root.resolve()
+    root_res = root.resolve()
     seen: list[Path] = []
-    queue = [root / n for n in entry_names if (root / n).exists()]
+    seen_set: set[Path] = set()
+    queue = [root_res / n for n in entry_names if (root_res / n).exists()]
     while queue:
         f = queue.pop(0)
         f = f / "default.nix" if f.is_dir() else f
-        if not f.exists() or f in seen or f.suffix != ".nix":
+        f = f.resolve()
+        if not f.exists() or f in seen_set or f.suffix != ".nix":
             continue
+        seen_set.add(f)
         seen.append(f)
-        text = "\n".join(l.split("#", 1)[0] for l in f.read_text(errors="replace").splitlines())
-        for rel in re.findall(r'(?<![A-Za-z0-9_])(\.{1,2}/[A-Za-z0-9_./-]+)', text):
-            cand = (f.parent / rel).resolve()
-            if cand.is_dir():
-                cand = cand / "default.nix"
+        ast = nix_ast.parse_file(f)
+        if ast is None:
+            continue
+        for lit, resolved in nix_ast.extract_path_refs(ast, base_dir=f.parent):
+            if lit.kind != "relative":
+                continue
+            cand = resolved / "default.nix" if resolved.is_dir() else resolved
             if cand.exists() and cand.suffix == ".nix":
                 queue.append(cand)
     return seen
 
 
-def _grep(files: list[Path], pattern: str, flags: int = 0) -> list[dict]:
-    """Return [{file, line, text}] for every source line (comments stripped) matching pattern."""
-    rx = re.compile(pattern, flags)
-    hits = []
-    for f in files:
-        try:
-            lines = f.read_text(errors="replace").splitlines()
-        except OSError:
+def _line_text(path: Path | None, line_no: int) -> str:
+    if path is None:
+        return ""
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+        if 1 <= line_no <= len(lines):
+            return lines[line_no - 1].strip()[:160]
+    except OSError:
+        pass
+    return ""
+
+
+def _bindings_to_hits(bindings: list[nix_ast.ResolvedBinding]) -> list[dict]:
+    seen: set[tuple[str, int]] = set()
+    out: list[dict] = []
+    for rb in bindings:
+        if rb.file is None:
             continue
-        for i, line in enumerate(lines, 1):
-            code = line.split("#", 1)[0] if not line.lstrip().startswith("#") else ""
-            if code.strip() and rx.search(code):
-                hits.append({"file": str(f), "line": i, "text": line.strip()[:160]})
-    return hits
-
-
-def _block_comment_lines(f: Path) -> set[int]:
-    """Line numbers inside /* ... */ comments — lines there are not evidence."""
-    out: set[int] = set()
-    depth = 0
-    for i, line in enumerate(f.read_text(errors="replace").splitlines(), 1):
-        if depth > 0:
-            out.add(i)
-        if "/*" in line:
-            depth += 1
-            out.add(i)
-        if "*/" in line and depth > 0:
-            depth -= 1
+        key = (str(rb.file), rb.span.line)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"file": str(rb.file), "line": rb.span.line, "text": _line_text(rb.file, rb.span.line)})
+    out.sort(key=lambda h: (h["file"], h["line"]))
     return out
 
 
-def _grep_active(files: list[Path], pattern: str, flags: int = 0) -> list[dict]:
-    hits = _grep(files, pattern, flags)
-    commented: dict[str, set[int]] = {}
-    keep = []
-    for h in hits:
-        cl = commented.setdefault(h["file"], _block_comment_lines(Path(h["file"])))
-        if h["line"] not in cl:
-            keep.append(h)
-    return keep
-
-
-_ENABLE_PREFIX = r"(?:[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*)"
+def _merge_hits(*groups: list[dict]) -> list[dict]:
+    seen: set[tuple[str, int]] = set()
+    out: list[dict] = []
+    for g in groups:
+        for h in g:
+            key = (h["file"], h["line"])
+            if key not in seen:
+                seen.add(key)
+                out.append(h)
+    out.sort(key=lambda h: (h["file"], h["line"]))
+    return out
 
 
 def _enabled(files: list[Path]) -> list[dict]:
-    """`x.y.enable = true;` plus block style `x.y = { enable = true; ... }` (enable within 6 lines)."""
-    out = []
-    for h in _grep_active(files, r"\b" + _ENABLE_PREFIX + r"\.([A-Za-z0-9_.-]+?)\.enable\s*=\s*true\b"):
-        m = re.search(r"\b(" + _ENABLE_PREFIX + r"\.[A-Za-z0-9_.-]+?)\.enable\s*=\s*true", h["text"])
-        if m:
-            out.append({"option": m.group(1), "file": h["file"], "line": h["line"]})
+    """Enabled options (`*.enable = true`, arbitrarily nested blocks, mkDefault/mkForce/mkIf) via AST."""
+    seen: set[tuple[str, str]] = set()
+    uniq: list[dict] = []
     for f in files:
-        lines = f.read_text(errors="replace").splitlines()
-        commented = _block_comment_lines(f)
-        for i, line in enumerate(lines, 1):
-            m = re.match(r"\s*(" + _ENABLE_PREFIX + r"\.[A-Za-z0-9_.-]+)\s*=\s*\{\s*$", line.split("#", 1)[0])
-            if m and i not in commented and any(re.match(r"\s*enable\s*=\s*true;", l) for l in lines[i:i + 6]):
-                out.append({"option": m.group(1), "file": str(f), "line": i})
-    # block style: `services = { foo = { enable = true; ... }; }` is common in home-manager
-    for f in files:
-        lines = f.read_text(errors="replace").splitlines()
-        stack: list[str] = []
-        for i, raw in enumerate(lines, 1):
-            line = raw.split("#", 1)[0]
-            m = re.match(r"\s*([A-Za-z0-9_.-]+)\s*=\s*\{\s*$", line)
-            if m:
-                stack.append(m.group(1))
-                if len(stack) >= 2 and stack[-2] in ("services", "programs") and any(re.match(r"\s*enable\s*=\s*true;", l) for l in lines[i:i + 6]):
-                    out.append({"option": stack[-2] + "." + stack[-1], "file": str(f), "line": i})
-            elif re.match(r"\s*\};?\s*$", line) and stack:
-                stack.pop()
-    seen = set()
-    uniq = []
-    for e in out:
-        key = (e["option"], e["file"])
-        if key not in seen:
-            seen.add(key)
-            uniq.append(e)
+        ast = nix_ast.parse_file(f)
+        if ast is None:
+            continue
+        for entry in nix_ast.extract_enabled_options(ast, file=f):
+            key = (entry["option"], entry["file"])
+            if key not in seen:
+                seen.add(key)
+                uniq.append(entry)
     return uniq
 
 
@@ -188,8 +175,72 @@ def agents_available() -> list[dict]:
     return out
 
 
+def _scan_nix_file_secrets(p: Path) -> list[dict]:
+    ast = nix_ast.parse_file(p)
+    if ast is None:
+        return _scan_text_file_secrets(p)
+    findings: list[dict] = []
+    seen_lines: set[int] = set()
+
+    # 1. AST binding check: secret-named attribute bound to a static StringLit (excludes comments,
+    #    `${...}` interpolations, `config.sops.*`, `age.*`, `*File`/`*Path` bindings structurally).
+    for rb in nix_ast.resolve_bindings(ast, file=p, unwrap_mk=False, resolve_let=False):
+        if not rb.path:
+            continue
+        leaf_key = rb.path[-1]
+        if not _SECRET_KEY_RE.search(leaf_key) or _SAFE_KEY_RE.search(leaf_key):
+            continue
+        if not isinstance(rb.value, nix_ast.StringLit):
+            continue
+        val = nix_ast.as_str(rb.value)
+        if val is None or len(val) < 6:
+            continue
+        if _SAFE_VALUE_RE.search(val):
+            continue
+        line_no = rb.span.line
+        if line_no not in seen_lines:
+            seen_lines.add(line_no)
+            findings.append({"file": str(p), "line": line_no, "kind": "assignment", "value": "<redacted>"})
+
+    # 2. String literal content scan (catches API tokens, private keys, SQL passwords, and embedded
+    #    config assignments inside multiline `''...''` strings while ignoring all Nix comments).
+    for node in nix_ast.walk(ast):
+        if not isinstance(node, nix_ast.StringLit):
+            continue
+        for line_no, line_txt in nix_ast.string_lines(node):
+            if line_no in seen_lines or not line_txt.strip():
+                continue
+            for kind, rx in SECRET_PATTERNS:
+                if rx.search(line_txt):
+                    if kind == "assignment" and _SAFE_VALUE_RE.search(line_txt):
+                        continue
+                    seen_lines.add(line_no)
+                    findings.append({"file": str(p), "line": line_no, "kind": kind, "value": "<redacted>"})
+                    break
+    findings.sort(key=lambda s: s["line"])
+    return findings
+
+
+def _scan_text_file_secrets(p: Path) -> list[dict]:
+    try:
+        text = p.read_text(errors="replace")
+    except OSError:
+        return []
+    findings: list[dict] = []
+    for i, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        for kind, rx in SECRET_PATTERNS:
+            if rx.search(line):
+                if kind == "assignment" and _SAFE_VALUE_RE.search(line):
+                    continue
+                findings.append({"file": str(p), "line": i, "kind": kind, "value": "<redacted>"})
+                break
+    return findings
+
+
 def secrets_scan(roots: list[Path]) -> list[dict]:
-    findings = []
+    findings: list[dict] = []
     for root in roots:
         if not root or not root.exists():
             continue
@@ -199,44 +250,59 @@ def secrets_scan(roots: list[Path]) -> list[dict]:
             if SECRET_FILENAMES.search(p.name) and p.suffix != ".nix":
                 findings.append({"file": str(p), "line": 0, "kind": "secret-looking-filename", "value": "<redacted>"})
                 continue
-            if p.suffix not in (".nix", ".toml", ".json", ".yaml", ".yml", ".conf", ".env", ".sh"):
-                continue
-            try:
-                text = p.read_text(errors="replace")
-            except OSError:
-                continue
-            for i, line in enumerate(text.splitlines(), 1):
-                if line.lstrip().startswith("#"):
-                    continue
-                for kind, rx in SECRET_PATTERNS:
-                    m = rx.search(line)
-                    if m:
-                        if kind == "assignment" and re.search(r"(sops|age|\$\{|config\.|environment\.|path|File)", line):
-                            continue
-                        findings.append({"file": str(p), "line": i, "kind": kind, "value": "<redacted>"})
-                        break
+            if p.suffix == ".nix":
+                findings.extend(_scan_nix_file_secrets(p))
+            elif p.suffix in (".toml", ".json", ".yaml", ".yml", ".conf", ".env", ".sh"):
+                findings.extend(_scan_text_file_secrets(p))
     return findings
 
 
 def deprecated_options(files: list[Path]) -> list[dict]:
-    out = []
+    out: list[dict] = []
+    seen: set[tuple[str, str, int]] = set()
     for opt, repl in RENAMED_OPTIONS.items():
-        for h in _grep_active(files, r"(^|[^A-Za-z0-9_.])" + re.escape(opt) + r"(\b|\.)"):
-            out.append({"option": opt, "replacement": repl, "file": h["file"], "line": h["line"]})
+        for rb in nix_ast.find_bindings(files, prefixes=(opt,)):
+            if rb.file is None:
+                continue
+            key = (opt, str(rb.file), rb.span.line)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"option": opt, "replacement": repl, "file": str(rb.file), "line": rb.span.line})
     return out
 
 
-def _list_values(text: str, key: str) -> list[str]:
-    m = re.search(r"%s\s*=\s*\[(.*?)\];" % re.escape(key), text, re.S)
-    if not m:
-        return []
-    body = "\n".join(l.split("#", 1)[0] for l in m.group(1).splitlines())
-    return re.findall(r'"([^"]+)"', body)
+def _list_values(files: list[Path], key: str, *, suffix: str | None = None) -> list[str]:
+    bindings = (
+        nix_ast.find_bindings(files, suffix=suffix)
+        if suffix
+        else nix_ast.find_bindings(files, exact=(key,))
+    )
+    out: list[str] = []
+    for rb in bindings:
+        for item in nix_ast.as_str_list(rb.value):
+            if item not in out:
+                out.append(item)
+    return out
 
 
-def _kv(text: str, key: str) -> str | None:
-    m = re.search(r"(?m)^\s*%s\s*=\s*([^;]+);" % re.escape(key), text)
-    return m.group(1).strip() if m else None
+def _scalar_value(files: list[Path], key: str, *, suffix: str | None = None) -> str | None:
+    bindings = (
+        nix_ast.find_bindings(files, suffix=suffix)
+        if suffix
+        else nix_ast.find_bindings(files, exact=(key,))
+    )
+    for rb in bindings:
+        s = nix_ast.as_str(rb.value)
+        if s is not None:
+            return s
+        i = nix_ast.as_int(rb.value)
+        if i is not None:
+            return str(i)
+        b = nix_ast.as_bool(rb.value)
+        if b is not None:
+            return "true" if b else "false"
+    return None
 
 
 def git_state(path: Path | None) -> dict:
@@ -252,27 +318,38 @@ def git_state(path: Path | None) -> dict:
 
 
 def disk() -> dict:
-    out = {}
-    for name, p in (("root", "/"), ("boot", "/boot"), ("nix_store", "/nix/store")):
+    out: dict = {}
+    is_darwin = sys.platform == "darwin"
+    mounts = (("root", "/"), ("nix_store", "/nix/store")) if is_darwin else (("root", "/"), ("boot", "/boot"), ("nix_store", "/nix/store"))
+    for name, p in mounts:
         try:
             u = shutil.disk_usage(p)
-            out[name] = {"path": p, "total_gib": round(u.total / 2**30, 1), "free_gib": round(u.free / 2**30, 2), "used_pct": round(100 * (u.total - u.free) / u.total)}
+            out[name] = {
+                "path": p,
+                "total_gib": round(u.total / 2**30, 1),
+                "free_gib": round(u.free / 2**30, 2),
+                "used_pct": round(100 * (u.total - u.free) / u.total),
+            }
         except OSError:
             pass
-    cur = nix.current_system()
-    if cur:
-        need = 0
-        for f in ("kernel", "initrd"):
-            try:
-                need += os.stat(cur / f, follow_symlinks=True).st_size
-            except OSError:
-                pass
-        out["boot_need_mib"] = round(need / 2**20, 1)
+    if not is_darwin:
+        cur = nix.current_system()
+        if cur:
+            need = 0
+            for f in ("kernel", "initrd"):
+                try:
+                    need += os.stat(cur / f, follow_symlinks=True).st_size
+                except OSError:
+                    pass
+            if need > 0:
+                out["boot_need_mib"] = round(need / 2**20, 1)
     return out
 
 
 def boot_entries() -> int | None:
-    """Count of bootloader entries; /boot is usually root-only, so fall back to sudo -n."""
+    """Count of bootloader entries on Linux; None on macOS where /boot/loader/entries does not exist."""
+    if sys.platform == "darwin":
+        return None
     d = Path("/boot/loader/entries")
     if os.access(d, os.R_OK):
         return len(list(d.glob("*.conf")))
@@ -281,6 +358,8 @@ def boot_entries() -> int | None:
 
 
 def timers() -> list[dict]:
+    if sys.platform == "darwin":
+        return darwin.maintenance_jobs_darwin()
     out = []
     for scope in ("--system", "--user"):
         text = _run(["systemctl", scope, "list-timers", "--all", "--no-pager", "--no-legend"])
@@ -294,6 +373,11 @@ def timers() -> list[dict]:
 
 
 def failed_units() -> dict:
+    if sys.platform == "darwin":
+        return {
+            "system": darwin.launchd_snapshot(user=False)["failed"],
+            "user": darwin.launchd_snapshot(user=True)["failed"],
+        }
     return {
         "system": [l.split()[0] for l in _run(["systemctl", "--failed", "--no-legend", "--no-pager", "--plain"]).splitlines() if l.strip()],
         "user": [l.split()[0] for l in _run(["systemctl", "--user", "--failed", "--no-legend", "--no-pager", "--plain"]).splitlines() if l.strip()],
@@ -301,6 +385,8 @@ def failed_units() -> dict:
 
 
 def hardware() -> dict:
+    if sys.platform == "darwin":
+        return darwin.hardware_darwin()
     hw: dict = {}
     hw["kernel_running"] = os.uname().release
     try:
@@ -321,9 +407,13 @@ def hardware() -> dict:
     if not hw.get("gpu") and shutil.which("lspci"):
         hw["gpu"] = next((l.split(":", 2)[-1].strip() for l in _run(["lspci"]).splitlines() if re.search(r"VGA|3D|Display", l)), None)
     try:
-        hw["rtprio_limit"] = resource.getrlimit(resource.RLIMIT_RTPRIO)[1]
-        ml = resource.getrlimit(resource.RLIMIT_MEMLOCK)[1]
-        hw["memlock_limit"] = "unlimited" if ml == resource.RLIM_INFINITY else ml
+        rtprio = getattr(resource, "RLIMIT_RTPRIO", None)
+        if rtprio is not None:
+            hw["rtprio_limit"] = resource.getrlimit(rtprio)[1]
+        memlock = getattr(resource, "RLIMIT_MEMLOCK", None)
+        if memlock is not None:
+            ml = resource.getrlimit(memlock)[1]
+            hw["memlock_limit"] = "unlimited" if ml == resource.RLIM_INFINITY else ml
     except (ValueError, OSError):
         pass
     return hw
@@ -334,8 +424,6 @@ def drift(cfg: nix.Config) -> dict:
     out: dict = {"etc_files_not_from_store": [], "hm_backup_collisions": [], "user_profile_packages": []}
     cur = nix.current_system()
     if cur and (cur / "etc").exists():
-        # NixOS installs some /etc entries as copies (sudoers, crontab...). Drift = a live regular file whose
-        # content differs from what the generation provides, or a live file with no counterpart in the generation.
         for p in sorted((cur / "etc").rglob("*")):
             if not (p.is_symlink() or p.is_file()):
                 continue
@@ -364,22 +452,18 @@ def drift(cfg: nix.Config) -> dict:
 
 
 def cfg_backup_exts(cfg: nix.Config) -> set[str]:
-    """home-manager backup extensions configured in the trees (home-manager.backupFileExtension / -b flag habits)."""
-    exts = set()
+    """home-manager backup extensions configured in the trees (home-manager.backupFileExtension)."""
+    exts: set[str] = set()
     for root in cfg.config_repos:
-        for p in _nix_files(root):
-            try:
-                m = re.search(r'backupFileExtension\s*=\s*"([^"]+)"', p.read_text(errors="replace"))
-            except OSError:
-                continue
-            if m:
-                exts.add(m.group(1))
+        for rb in nix_ast.find_bindings(_nix_files(root), suffix="backupFileExtension"):
+            val = nix_ast.as_str(rb.value)
+            if val:
+                exts.add(val)
     return exts
 
 
 def fingerprint(facts: dict) -> str:
     """Stable digest of what would change the docs: inputs, enabled options, kernel/audio/gpu settings, hardware, drift."""
-    import hashlib
     keys = {
         "inputs": sorted(i["name"] for i in facts.get("inputs", [])),
         "enabled": sorted(e["option"] for scope in facts.get("enabled", {}).values() for e in scope),
@@ -400,33 +484,150 @@ def fingerprint(facts: dict) -> str:
     return hashlib.sha256(json.dumps(keys, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
-def unused_inputs(flake_text: str, names: list[str]) -> list[str]:
-    """Inputs declared in flake.nix but never referenced outside the `inputs = { ... }` block."""
-    m = re.search(r"inputs\s*=\s*\{", flake_text)
-    body = flake_text
-    if m:
-        depth, i = 0, m.end() - 1
-        while i < len(flake_text):
-            depth += {"{": 1, "}": -1}.get(flake_text[i], 0)
-            if depth == 0:
-                break
-            i += 1
-        body = flake_text[:m.start()] + flake_text[i + 1:]
-    code = "\n".join(l.split("#", 1)[0] for l in body.splitlines())
-    return [n for n in names if not re.search(r"(?<![A-Za-z0-9_-])%s(?![A-Za-z0-9_-])" % re.escape(n), code)]
+def unused_inputs(
+    flake_text: str,
+    names: list[str],
+    *,
+    flake_dir: Path | None = None,
+    files: list[Path] | None = None,
+    lock_data: dict | None = None,
+) -> list[str]:
+    """Inputs declared in flake.nix that are genuinely unused across outputs, reachable modules,
+    and transitive `follows` edges (via `nix_graph.input_dependency_graph`)."""
+    return nix_graph.unused_inputs(
+        flake_dir,
+        files or (),
+        flake_text=flake_text,
+        input_names=names,
+        lock_data=lock_data,
+    )
 
 
 def config_assets(roots: list[Path], min_mb: float = 1.0) -> list[dict]:
-    """Non-Nix files the configuration references by name (images, fonts, sounds...): they are inputs, not clutter."""
+    """Non-Nix files the configuration references by name (images, fonts, sounds...) via AST PathLit/StringLit."""
+    asset_exts = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".ttf", ".otf", ".wav", ".ogg", ".mp3", ".flac")
     out = []
     for root in roots:
         if not root or not root.exists():
             continue
-        texts = " ".join(p.read_text(errors="replace") for p in _nix_files(root))
+        referenced_chunks: list[str] = []
+        for nf in _nix_files(root):
+            ast = nix_ast.parse_file(nf)
+            if ast is None:
+                continue
+            for node in nix_ast.walk(ast):
+                if isinstance(node, nix_ast.PathLit):
+                    referenced_chunks.append(node.raw)
+                elif isinstance(node, nix_ast.StringLit):
+                    for part in node.parts:
+                        if isinstance(part, str):
+                            referenced_chunks.append(part)
+        joined = "\n".join(referenced_chunks)
         for p in sorted(root.rglob("*")):
-            if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".ttf", ".otf", ".wav", ".ogg", ".mp3", ".flac") and p.name in texts:
-                out.append({"file": str(p), "mb": round(p.stat().st_size / 2**20, 1), "tracked": _run(["git", "-C", str(root), "ls-files", "--error-unmatch", str(p)]).strip() != ""})
+            if p.is_file() and p.suffix.lower() in asset_exts and p.name in joined:
+                out.append({
+                    "file": str(p),
+                    "mb": round(p.stat().st_size / 2**20, 1),
+                    "tracked": _run(["git", "-C", str(root), "ls-files", "--error-unmatch", str(p)]).strip() != "",
+                })
     return out
+
+
+def _hardware_edits(sys_files: list[Path]) -> list[dict]:
+    hw_files = [f for f in sys_files if f.name == "hardware-configuration.nix"]
+    if not hw_files:
+        return []
+    hits = _merge_hits(
+        _bindings_to_hits(
+            nix_ast.find_bindings(
+                hw_files,
+                prefixes=("boot.kernelParams", "systemd", "boot.enableEmergencyMode", "systemd.sleep"),
+                suffix="enableEmergencyMode",
+            )
+        ),
+        nix_ast.find_semantic_hits(
+            hw_files,
+            attr_names=("watchdog", "enableEmergencyMode"),
+            string_substrings=("/mnt/",),
+        ),
+    )
+    # Also catch `fileSystems."/mnt/..."` where `/mnt/` is inside an attribute segment name
+    extra: list[dict] = []
+    for f in hw_files:
+        ast = nix_ast.parse_file(f)
+        if ast is None:
+            continue
+        for rb in nix_ast.resolve_bindings(ast, file=f, unwrap_mk=True, resolve_let=True):
+            if any("/mnt/" in seg or "watchdog" in seg for seg in rb.path):
+                extra.append({"file": str(f), "line": rb.span.line, "text": _line_text(f, rb.span.line)})
+    return _merge_hits(hits, extra)
+
+
+def _realtime_hits(sys_files: list[Path]) -> list[dict]:
+    rt_bindings = [
+        rb for rb in nix_ast.find_bindings(sys_files, suffix="kernel.realtime")
+        if nix_ast.as_bool(rb.value) is True
+    ]
+    extra: list[dict] = []
+    rt_ident_re = re.compile(r"linuxPackages(?:_[a-z0-9]+)?_rt\b|linux_rt|-rt\d")
+    for f in sys_files:
+        ast = nix_ast.parse_file(f)
+        if ast is None:
+            continue
+        for node in nix_ast.walk(ast):
+            if isinstance(node, nix_ast.Ident) and rt_ident_re.search(node.name):
+                extra.append({"file": str(f), "line": node.span.line, "text": _line_text(f, node.span.line)})
+            elif isinstance(node, nix_ast.Select):
+                names = node.path.static_names() or ()
+                if any(rt_ident_re.search(n) for n in names):
+                    extra.append({"file": str(f), "line": node.span.line, "text": _line_text(f, node.span.line)})
+            elif isinstance(node, nix_ast.StringLit):
+                for ln, txt in nix_ast.string_lines(node):
+                    if rt_ident_re.search(txt):
+                        extra.append({"file": str(f), "line": ln, "text": _line_text(f, ln)})
+    return _merge_hits(_bindings_to_hits(rt_bindings), extra)
+
+
+def _true_bindings_hits(files: list[Path], *, exact: tuple[str, ...] = (), suffix: str | None = None) -> list[dict]:
+    found = [
+        rb for rb in nix_ast.find_bindings(files, exact=exact, suffix=suffix)
+        if nix_ast.as_bool(rb.value) is True
+    ]
+    return _bindings_to_hits(found)
+
+
+def _no_sleep_hits(sys_files: list[Path]) -> list[dict]:
+    target_disables = [
+        rb for rb in nix_ast.find_bindings(
+            sys_files,
+            exact=(
+                "systemd.targets.sleep.enable",
+                "systemd.targets.suspend.enable",
+                "systemd.targets.hibernate.enable",
+                "systemd.targets.hybrid-sleep.enable",
+            ),
+        )
+        if nix_ast.as_bool(rb.value) is False
+    ]
+    return _merge_hits(
+        _bindings_to_hits(target_disables),
+        nix_ast.find_semantic_hits(
+            sys_files,
+            attr_names=("AllowSuspend", "AllowHibernation"),
+            string_substrings=("AllowSuspend", "AllowHibernation"),
+        ),
+    )
+
+
+def _notifier_info(cfg: nix.Config) -> dict:
+    if cfg.platform == "darwin" or sys.platform == "darwin":
+        return {"osascript": shutil.which("osascript"), "daemon": "NotificationCenter"}
+    return {
+        "notify_send": shutil.which("notify-send"),
+        "daemon": _run(["pgrep", "-l", "-x", "mako|dunst|swaync|fnott|hyprpanel"]).strip()
+        or _run(["pgrep", "-lf", "mako|dunst|swaync"]).strip()[:60]
+        or None,
+    }
 
 
 def mine(cfg: nix.Config, runtime: bool = True) -> dict:
@@ -434,9 +635,10 @@ def mine(cfg: nix.Config, runtime: bool = True) -> dict:
     sys_files = reachable(cfg.flake_dir, ("flake.nix", "configuration.nix", "darwin-configuration.nix"))
     all_hm = _nix_files(cfg.hm_dir) if cfg.hm_dir and cfg.hm_dir != cfg.flake_dir else []
     hm_files = reachable(cfg.hm_dir, ("home.nix", "flake.nix")) if all_hm else []
-    all_text = {str(f): f.read_text(errors="replace") for f in sys_files + hm_files}
-    conf = all_text.get(str(cfg.flake_dir / "configuration.nix"), "")
-    hwconf = all_text.get(str(cfg.flake_dir / "hardware-configuration.nix"), "")
+    all_files = sys_files + hm_files
+    flake_nix = cfg.flake_dir / "flake.nix"
+    flake_text = flake_nix.read_text(errors="replace") if flake_nix.exists() else ""
+    locked_inputs = nix.lock_inputs(cfg.flake_dir)
 
     facts: dict = {
         "mined_at": nix.datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -451,70 +653,187 @@ def mine(cfg: nix.Config, runtime: bool = True) -> dict:
             "impure": cfg.impure,
             "impure_reasons": cfg.impure_reasons,
             "nix_args": cfg.nix_args(),
-            "state_version": _kv(conf, "system.stateVersion"),
-            "hm_state_version": next((_kv(t, "home.stateVersion") for t in all_text.values() if "home.stateVersion" in t), None),
+            "state_version": _scalar_value(sys_files, "system.stateVersion"),
+            "hm_state_version": _scalar_value(all_files, "home.stateVersion"),
             "git": {str(r): git_state(r) for r in cfg.config_repos},
-            "files": {"system": len(sys_files), "hm": len(hm_files), "system_unreachable": len(all_sys) - len(sys_files), "hm_unreachable": len(all_hm) - len(hm_files)},
+            "files": {
+                "system": len(sys_files),
+                "hm": len(hm_files),
+                "system_unreachable": len(all_sys) - len(sys_files),
+                "hm_unreachable": len(all_hm) - len(hm_files),
+            },
         },
-        "inputs": [i.__dict__ for i in nix.lock_inputs(cfg.flake_dir)],
+        "inputs": [i.__dict__ for i in locked_inputs],
         "kernel": {
-            "configured_packages": _grep_active(sys_files, r"(kernel\.packages|boot\.kernelPackages)\s*="),
-            "preempt_rt": _grep_active(sys_files, r"PREEMPT_RT\s*=\s*yes"),
-            "realtime": _grep_active(sys_files, r"(kernel\.realtime\s*=\s*true|linuxPackages(_[a-z0-9]+)?_rt\b|linux_rt|-rt\d)"),
-            "params": _list_values(hwconf + "\n" + conf, "boot.kernelParams"),
-            "sysctl_rt": _grep_active(sys_files, r"sched_rt_runtime_us|vm\.dirty_ratio|vm\.vfs_cache_pressure"),
-            "blacklisted_modules": _list_values(conf, "boot.blacklistedKernelModules"),
+            "configured_packages": _bindings_to_hits(
+                nix_ast.find_bindings(sys_files, exact=("boot.kernelPackages",), suffix="kernel.packages")
+            ),
+            "preempt_rt": nix_ast.find_semantic_hits(
+                sys_files,
+                attr_names=("PREEMPT_RT",),
+                string_substrings=("PREEMPT_RT",),
+            ),
+            "realtime": _realtime_hits(sys_files),
+            "params": _list_values(sys_files, "boot.kernelParams"),
+            "sysctl_rt": nix_ast.find_semantic_hits(
+                sys_files,
+                attr_names=("kernel.sched_rt_runtime_us", "vm.dirty_ratio", "vm.vfs_cache_pressure"),
+                string_substrings=("sched_rt_runtime_us", "vm.dirty_ratio", "vm.vfs_cache_pressure"),
+            ),
+            "blacklisted_modules": _list_values(sys_files, "boot.blacklistedKernelModules"),
         },
         "audio": {
-            "tuning": _grep_active(sys_files, r"^\s*(musnix|services\.jack|security\.rtkit|boot\.kernel\.sysctl\.\"kernel\.sched_rt|hardware\.ksm)[A-Za-z0-9_.\"]*\s*="),
-            "jack_args": _list_values(conf, "extraOptions"),
-            "jack_enabled": _grep_active(sys_files, r"services\.jack\.jackd\.enable\s*=\s*true|jackd\s*=\s*\{|jackd\.enable\s*=\s*true"),
-            "irq_priorities": _grep_active(sys_files, r"rtirq|nameList|highList|threadirqs"),
-            "rtkit": _grep_active(sys_files, r"security\.rtkit\.enable\s*=\s*true"),
-            "pipewire": _grep_active(sys_files, r"services\.pipewire\.[a-z.]*enable\s*="),
-            "pulseaudio": _grep_active(sys_files, r"pulseaudio\.enable\s*=\s*true"),
-            "soundcard_pci": _kv(conf, "musnix.soundcardPciId") or _kv(conf, "soundcardPciId"),
-            "no_sleep": _grep_active(sys_files, r"(AllowSuspend|AllowHibernation|targets\.(sleep|suspend|hibernate|hybrid-sleep)\.enable\s*=\s*false)"),
-            "cpu_governor": _grep_active(sys_files, r"cpuFreqGovernor|cpufreq\.default_governor"),
+            "tuning": _bindings_to_hits(
+                nix_ast.find_bindings(
+                    sys_files,
+                    prefixes=("musnix", "services.jack", "security.rtkit", "hardware.ksm", "boot.kernel.sysctl.kernel.sched_rt_runtime_us"),
+                )
+            ),
+            "jack_args": _list_values(sys_files, "services.jack.jackd.extraOptions", suffix="extraOptions"),
+            "jack_enabled": _merge_hits(
+                _true_bindings_hits(sys_files, exact=("services.jack.jackd.enable",), suffix="jackd.enable"),
+                _bindings_to_hits(nix_ast.find_bindings(sys_files, exact=("services.jack.jackd",))),
+            ),
+            "irq_priorities": nix_ast.find_semantic_hits(
+                sys_files,
+                attr_prefixes=("musnix.rtirq",),
+                attr_names=("rtirq", "nameList", "highList"),
+                string_substrings=("threadirqs",),
+            ),
+            "rtkit": _true_bindings_hits(sys_files, exact=("security.rtkit.enable",)),
+            "pipewire": _bindings_to_hits(
+                [rb for rb in nix_ast.find_bindings(sys_files, prefixes=("services.pipewire",)) if rb.path[-1] == "enable"]
+            ),
+            "pulseaudio": _true_bindings_hits(
+                sys_files,
+                exact=("hardware.pulseaudio.enable", "services.pulseaudio.enable"),
+                suffix="pulseaudio.enable",
+            ),
+            "soundcard_pci": _scalar_value(sys_files, "musnix.soundcardPciId", suffix="soundcardPciId"),
+            "no_sleep": _no_sleep_hits(sys_files),
+            "cpu_governor": _merge_hits(
+                _bindings_to_hits(nix_ast.find_bindings(sys_files, suffix="cpuFreqGovernor")),
+                nix_ast.find_semantic_hits(sys_files, string_substrings=("cpufreq.default_governor",)),
+            ),
             "hm_audio_modules": [str(f) for f in hm_files if "/audio/" in str(f)],
         },
         "gpu": {
-            "video_drivers": _list_values(conf, "services.xserver.videoDrivers"),
-            "nvidia": _grep_active(sys_files, r"hardware\.nvidia[.-][A-Za-z0-9_.-]*\s*=|hardware\.nvidia\s*=\s*\{"),
-            "cuda": _grep_active(sys_files + hm_files, r"cuda|acceleration\s*=\s*\"cuda\""),
+            "video_drivers": _list_values(sys_files, "services.xserver.videoDrivers"),
+            "nvidia": _bindings_to_hits(nix_ast.find_bindings(sys_files, prefixes=("hardware.nvidia",))),
+            "cuda": _merge_hits(
+                _bindings_to_hits(nix_ast.find_bindings(all_files, suffix="cudaSupport")),
+                nix_ast.find_semantic_hits(
+                    all_files,
+                    idents=("cuda", "cudaPackages"),
+                    attr_names=("cuda", "cudaSupport"),
+                    string_substrings=("cuda",),
+                ),
+            ),
         },
         "enabled": {"system": _enabled(sys_files), "hm": _enabled(hm_files)},
-        "ai": _grep_active(sys_files + hm_files, r"(ollama|llama|open-webui|lmstudio|vllm|comfyui|whisper|cuda|rocm|claude-code|codex|opencode|copilot|aider|\bagent\b)"),
+        "ai": nix_ast.find_semantic_hits(
+            all_files,
+            attr_prefixes=("services.ollama", "services.open-webui"),
+            idents=(
+                "ollama", "llama", "llama-cpp", "open-webui", "lmstudio", "vllm", "comfyui",
+                "whisper", "cuda", "rocm", "claude-code", "codex", "opencode", "copilot", "aider", "agent",
+            ),
+            attr_names=(
+                "ollama", "llama", "open-webui", "lmstudio", "vllm", "comfyui",
+                "whisper", "cuda", "rocm", "claude-code", "codex", "opencode", "copilot", "aider", "agent",
+            ),
+            string_substrings=("ollama", "claude-code", "open-webui", "comfyui", "vllm", "whisper"),
+        ),
         "maintenance": {
-            "auto_upgrade": _grep_active(sys_files, r"system\.autoUpgrade\.enable\s*="),
-            "gc": _grep_active(sys_files, r"nix\.gc\.|nh\.clean|autoExpire|auto-optimise-store|optimise\.automatic"),
-            "boot_limit": _kv(conf, "boot.loader.systemd-boot.configurationLimit"),
+            "auto_upgrade": _bindings_to_hits(nix_ast.find_bindings(sys_files, exact=("system.autoUpgrade.enable",))),
+            "gc": _bindings_to_hits(
+                nix_ast.find_bindings(
+                    sys_files,
+                    prefixes=("nix.gc", "programs.nh.clean", "nh.clean", "nix.optimise"),
+                    exact=("nix.settings.auto-optimise-store",),
+                    suffix="autoExpire",
+                )
+            ),
+            "boot_limit": _scalar_value(sys_files, "boot.loader.systemd-boot.configurationLimit"),
             "nightly_jobs": [str(f) for f in hm_files + sys_files if re.search(r"(nightly|auto-?update|autoupgrade)", f.name, re.I)],
             "timers": timers() if runtime else [],
-            "cron": _grep_active(sys_files, r"systemCronJobs|services\.cron\.enable"),
+            "cron": _bindings_to_hits(
+                nix_ast.find_bindings(sys_files, exact=("services.cron.enable", "services.cron.systemCronJobs"), suffix="systemCronJobs")
+            ),
         },
-        "privacy": _grep_active(sys_files + hm_files, r"(DO_NOT_TRACK|TELEMETRY|NO_ANALYTICS|telemetry_disabled|enable_metrics\s*=\s*false|searx|\btor\b|tor-browser|sops|agenix|privacy)"),
-        "network": _grep_active(sys_files, r"(tailscale|openssh|mosh|networkmanager|firewall|hosts\s*=|extraHosts)"),
-        "hardware_edits": _grep_active([f for f in sys_files if f.name == "hardware-configuration.nix"], r"(boot\.kernelParams|systemd\.|watchdog|sleep\.settings|enableEmergencyMode|/mnt/)"),
-        "theming": _grep_active(sys_files + hm_files, r"(stylix|base16|polarity|colorScheme|colorscheme|palette|wallpaper|\bimage\s*=|accentColor|profileName|registry\.profiles)"),
-        "unused_inputs": unused_inputs(all_text.get(str(cfg.flake_dir / "flake.nix"), ""), [i.name for i in nix.lock_inputs(cfg.flake_dir)]),
+        "privacy": nix_ast.find_semantic_hits(
+            all_files,
+            attr_prefixes=("sops", "age", "services.searx", "services.tor"),
+            idents=("tor", "tor-browser", "sops", "agenix", "searx"),
+            attr_names=("DO_NOT_TRACK", "TELEMETRY", "NO_ANALYTICS", "telemetry_disabled", "enable_metrics", "sops", "agenix", "privacy", "searx", "tor"),
+            string_substrings=("DO_NOT_TRACK", "NO_ANALYTICS"),
+        ),
+        "network": nix_ast.find_semantic_hits(
+            sys_files,
+            attr_prefixes=("services.tailscale", "services.openssh", "programs.mosh", "networking.networkmanager", "networking.firewall", "networking.hosts", "networking.extraHosts"),
+            idents=("tailscale", "openssh", "mosh", "networkmanager"),
+            attr_names=("tailscale", "openssh", "mosh", "networkmanager", "firewall", "hosts", "extraHosts"),
+        ),
+        "hardware_edits": _hardware_edits(sys_files),
+        "theming": nix_ast.find_semantic_hits(
+            all_files,
+            attr_prefixes=("stylix", "catppuccin"),
+            attr_names=("stylix", "base16", "base16Scheme", "polarity", "colorScheme", "colorscheme", "palette", "wallpaper", "image", "accentColor", "profileName", "profiles"),
+        ),
+        "unused_inputs": unused_inputs(
+            flake_text,
+            [i.name for i in locked_inputs],
+            flake_dir=cfg.flake_dir,
+            files=all_files,
+        ),
         "config_assets": config_assets([cfg.flake_dir] + ([cfg.hm_dir] if cfg.hm_dir and cfg.hm_dir != cfg.flake_dir else [])),
-        "deprecated_options": deprecated_options(sys_files + hm_files),
+        "deprecated_options": deprecated_options(all_files),
         "secrets": secrets_scan([cfg.flake_dir] + ([cfg.hm_dir] if cfg.hm_dir and cfg.hm_dir != cfg.flake_dir else [])),
-        "dead_files": {"system": [str(f) for f in all_sys if f not in sys_files], "hm": [str(f) for f in all_hm if f not in hm_files]},
+        "dead_files": {
+            "system": [str(f) for f in all_sys if f.resolve() not in {p.resolve() for p in sys_files}],
+            "hm": [str(f) for f in all_hm if f.resolve() not in {p.resolve() for p in hm_files}],
+        },
     }
+
+    # Darwin-specific configuration facts (launchd / homebrew) when on darwin or present in sources
+    launchd_hits = _bindings_to_hits(nix_ast.find_bindings(sys_files, prefixes=("launchd",)))
+    homebrew_hits = _bindings_to_hits(nix_ast.find_bindings(sys_files, prefixes=("homebrew",)))
+    if cfg.platform == "darwin" or launchd_hits or homebrew_hits:
+        facts["darwin"] = {
+            "launchd": launchd_hits,
+            "homebrew": homebrew_hits,
+        }
+
+    # Fleet metadata when multiple targets or fleet mode are configured
+    resolved = cfg.resolved_targets() if hasattr(cfg, "resolved_targets") else []
+    if getattr(cfg, "fleet_mode", False) or len(resolved) > 1:
+        facts["fleet"] = {
+            "fleet_mode": bool(getattr(cfg, "fleet_mode", False)),
+            "local_system": getattr(cfg, "local_system", None) or fleet.local_system(),
+            "targets": [t.as_dict() for t in resolved],
+        }
+
     rules = docs.host_rules(cfg.docs_dir)
     env_guard = [u.strip() for u in os.environ.get("IHC_GUARDED_UNITS", "").split(",") if u.strip()]
     facts["host_rules"] = rules
     facts["guarded_units"] = sorted(set(rules["guarded_units"] + env_guard))
-    facts["guarded_unit_patterns"] = GUARDED_UNIT_PATTERNS
+    facts["guarded_unit_patterns"] = (
+        GUARDED_UNIT_PATTERNS + darwin.DARWIN_GUARDED_PATTERNS
+        if cfg.platform == "darwin"
+        else GUARDED_UNIT_PATTERNS
+    )
+
     if runtime:
         cur = nix.current_system()
         sys_gens = nix.generations(cfg.system_profile)
         hm_gens = nix.generations(cfg.hm_profile)
         lock_nixpkgs = next((i for i in facts["inputs"] if i["name"] == "nixpkgs"), None)
         running_date = nix.store_path_date(cur) if cur else None
-        lock_date = datetime.strptime(lock_nixpkgs["last_modified"], "%Y-%m-%d").replace(tzinfo=timezone.utc) if lock_nixpkgs and lock_nixpkgs.get("last_modified") else None
+        lock_date = (
+            datetime.strptime(lock_nixpkgs["last_modified"], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            if lock_nixpkgs and lock_nixpkgs.get("last_modified")
+            else None
+        )
         facts["runtime"] = {
             "current_system": str(cur) if cur else None,
             "running_nixpkgs_date": running_date.strftime("%Y-%m-%d") if running_date else None,
@@ -531,7 +850,7 @@ def mine(cfg: nix.Config, runtime: bool = True) -> dict:
             "failed_units": failed_units(),
             "agents": agents_available(),
             "api_keys_in_env": [k for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY") if os.environ.get(k)],
-            "notifier": {"notify_send": shutil.which("notify-send"), "daemon": _run(["pgrep", "-l", "-x", "mako|dunst|swaync|fnott|hyprpanel"]).strip() or _run(["pgrep", "-lf", "mako|dunst|swaync"]).strip()[:60] or None},
+            "notifier": _notifier_info(cfg),
             "local_inputs": {i["name"]: git_state(Path(i["ref"].replace("file://", ""))) for i in facts["inputs"] if i["local"]},
             "drift": drift(cfg),
         }
@@ -547,15 +866,44 @@ def summary_lines(facts: dict) -> list[str]:
     """Short human summary used by `ihc status` and agent prompts."""
     rt = facts.get("runtime", {})
     lines = [
-        "host=%s platform=%s flake=%s host_attr=%s hm_attr=%s" % (facts["host"], facts["platform"], facts["config"]["flake_dir"], facts["config"]["host_attr"], facts["config"]["hm_attr"]),
+        "host=%s platform=%s flake=%s host_attr=%s hm_attr=%s" % (
+            facts["host"], facts["platform"], facts["config"]["flake_dir"],
+            facts["config"]["host_attr"], facts["config"]["hm_attr"],
+        ),
         "impure=%s nix_args=%s" % (facts["config"]["impure"], " ".join(facts["config"]["nix_args"])),
     ]
+    fl = facts.get("fleet")
+    if fl and fl.get("targets"):
+        t_parts = [
+            "%s(%s%s)" % (t["id"], t["capability"], (",%s" % t["system"]) if t.get("system") else "")
+            for t in fl["targets"]
+        ]
+        lines.append("fleet: %d target(s) [%s]" % (len(t_parts), ", ".join(t_parts)))
     if rt:
         d = rt.get("disk", {})
+        if "boot" in d:
+            disk_line = "disk free: / %s GiB, /boot %s GiB (need ~%s MiB per generation), failed units: %s" % (
+                d.get("root", {}).get("free_gib"),
+                d.get("boot", {}).get("free_gib"),
+                d.get("boot_need_mib"),
+                rt.get("failed_units"),
+            )
+        else:
+            disk_line = "disk free: / %s GiB, /nix/store %s GiB, failed units: %s" % (
+                d.get("root", {}).get("free_gib"),
+                d.get("nix_store", {}).get("free_gib"),
+                rt.get("failed_units"),
+            )
         lines += [
-            "running nixpkgs %s, lock nixpkgs %s, drift %s days; generations system=%s hm=%s" % (rt.get("running_nixpkgs_date"), rt.get("lock_nixpkgs_date"), rt.get("drift_days"), rt.get("system_generations"), rt.get("hm_generations")),
-            "disk free: / %s GiB, /boot %s GiB (need ~%s MiB per generation), failed units: %s" % (d.get("root", {}).get("free_gib"), d.get("boot", {}).get("free_gib"), d.get("boot_need_mib"), rt.get("failed_units")),
-            "agents: " + ", ".join("%s(%s%s)" % (a["name"], "authed" if a["authed"] else "no-auth", "" if a["path"] else ",missing") for a in rt.get("agents", [])),
+            "running nixpkgs %s, lock nixpkgs %s, drift %s days; generations system=%s hm=%s" % (
+                rt.get("running_nixpkgs_date"), rt.get("lock_nixpkgs_date"),
+                rt.get("drift_days"), rt.get("system_generations"), rt.get("hm_generations"),
+            ),
+            disk_line,
+            "agents: " + ", ".join(
+                "%s(%s%s)" % (a["name"], "authed" if a["authed"] else "no-auth", "" if a["path"] else ",missing")
+                for a in rt.get("agents", [])
+            ),
         ]
     if rt.get("build_ledger"):
         lines.append("built from source lately (no configured binary cache had them): " + ", ".join("%s %d min" % (n, secs // 60) for n, secs in rt["build_ledger"]))
@@ -565,16 +913,24 @@ def summary_lines(facts: dict) -> list[str]:
         lines.append("deprecated options: %d" % len(facts["deprecated_options"]))
     dr = rt.get("drift", {})
     if dr and any(dr.values()):
-        lines.append("drift: %d /etc files not from the store, %d home-manager backup collisions, %d imperative profile packages" % (len(dr.get("etc_files_not_from_store", [])), len(dr.get("hm_backup_collisions", [])), len(dr.get("user_profile_packages", []))))
+        lines.append("drift: %d /etc files not from the store, %d home-manager backup collisions, %d imperative profile packages" % (
+            len(dr.get("etc_files_not_from_store", [])),
+            len(dr.get("hm_backup_collisions", [])),
+            len(dr.get("user_profile_packages", [])),
+        ))
     if facts.get("unused_inputs"):
         lines.append("unused flake inputs: " + ", ".join(facts["unused_inputs"]))
     assets = facts.get("config_assets", [])
     if assets:
-        lines.append("config assets: %d files, %.0f MB, %d not tracked by git" % (len(assets), sum(a["mb"] for a in assets), sum(1 for a in assets if not a["tracked"])))
+        lines.append("config assets: %d files, %.0f MB, %d not tracked by git" % (
+            len(assets), sum(a["mb"] for a in assets), sum(1 for a in assets if not a["tracked"]),
+        ))
     lines += (facts.get("aesthetics", {}).get("summary", []) or [])[:2]
     lines += (facts.get("security", {}).get("summary", []) or [])[:2]
     hr = facts.get("host_rules", {})
-    lines.append("host rules from MAINTENANCE.md: %d guarded units, %d health probes, %d busy checks" % (len(facts.get("guarded_units", [])), len(hr.get("health_probes", {})), len(hr.get("busy_checks", {}))))
+    lines.append("host rules from MAINTENANCE.md: %d guarded units, %d health probes, %d busy checks" % (
+        len(facts.get("guarded_units", [])), len(hr.get("health_probes", {})), len(hr.get("busy_checks", {})),
+    ))
     return lines
 
 

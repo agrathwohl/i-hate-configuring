@@ -1,3 +1,4 @@
+import json
 import shutil
 import tempfile
 import unittest
@@ -795,3 +796,424 @@ class AskAgentDidNotFinishTests(unittest.TestCase):
                 res = run_mod.ask(cfg, run, {}, "x")
         self.assertEqual(res["verdict"], "UNSOLVED")
         self.assertNotIn("reverted", seen)
+
+
+def _git_env() -> dict:
+    import os
+    return {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "ihc-test",
+        "GIT_AUTHOR_EMAIL": "ihc@example.invalid",
+        "GIT_COMMITTER_NAME": "ihc-test",
+        "GIT_COMMITTER_EMAIL": "ihc@example.invalid",
+    }
+
+
+def _run_git(repo: Path, *args: str) -> str:
+    import subprocess
+    res = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, env=_git_env(), check=True)
+    return res.stdout.strip()
+
+
+class DarwinActivationAndGenerationsTests(unittest.TestCase):
+    def test_darwin_activate_defers_without_touching_profile_and_notifies(self):
+        from ihc import prove, run as run_mod
+        seen_notify = []
+        with tempfile.TemporaryDirectory(prefix="ihc-darwin-act-") as d:
+            root = Path(d)
+            new_gen = root / "new-gen"
+            new_gen.mkdir()
+            cfg = nix.Config("darwin", root, "macbook", None, None, False, [], [], "macbook", "alice", root)
+            run = store.Run(kind="switch", id="t", dir=root)
+            v = prove.Verdict(ok=True, system_path=new_gen, mode="defer", mode_reasons=["guarded launchd services would restart: org.nixos.nix-daemon"])
+            with mock.patch.object(nix, "current_system", return_value=root / "old-gen"), \
+                 mock.patch.object(prove, "busy", return_value=[]), \
+                 mock.patch.object(prove, "switch_system", side_effect=AssertionError("must not switch when deferred")), \
+                 mock.patch.object(prove, "rollback_system", side_effect=AssertionError("must not rollback when deferred")), \
+                 mock.patch.object(run_mod, "notify", lambda t, b="", u="normal": seen_notify.append((t, b, u))):
+                act = run_mod.activate(cfg, run, {}, v, "auto", do_review=False)
+        self.assertEqual(act["system"], "deferred")
+        self.assertEqual(act["mode"], "defer")
+        self.assertFalse(act["rollback"])
+        self.assertEqual(len(seen_notify), 1)
+        self.assertIn("ACTIVATION DEFERRED", seen_notify[0][0])
+        self.assertIn(str(new_gen / "activate"), seen_notify[0][1])
+
+    def test_darwin_busy_check_switches_to_defer_not_boot(self):
+        from ihc import prove, run as run_mod
+        seen_notify = []
+        with tempfile.TemporaryDirectory(prefix="ihc-darwin-busy-") as d:
+            root = Path(d)
+            new_gen = root / "new-gen"
+            new_gen.mkdir()
+            cfg = nix.Config("darwin", root, "macbook", None, None, False, [], [], "macbook", "alice", root)
+            run = store.Run(kind="switch", id="t", dir=root)
+            v = prove.Verdict(ok=True, system_path=new_gen, mode="switch")
+            with mock.patch.object(nix, "current_system", return_value=root / "old-gen"), \
+                 mock.patch.object(prove, "busy", return_value=["logic-pro"]), \
+                 mock.patch.object(prove, "switch_system", side_effect=AssertionError("must not switch when busy")), \
+                 mock.patch.object(run_mod, "notify", lambda t, b="", u="normal": seen_notify.append((t, b, u))):
+                act = run_mod.activate(cfg, run, {}, v, "auto", do_review=False)
+        self.assertEqual(act["system"], "deferred")
+        self.assertEqual(act["mode"], "defer")
+        self.assertTrue(any("logic-pro" in r for r in act["reasons"]))
+
+    def test_darwin_pipeline_warns_when_fewer_than_two_generations(self):
+        import contextlib
+        from ihc import prove, run as run_mod, security
+        seen_notify = []
+        with tempfile.TemporaryDirectory(prefix="ihc-darwin-gens-") as d:
+            root = Path(d)
+            cfg = nix.Config("darwin", root, "macbook", None, None, False, [], [], "macbook", "alice", root)
+            sec = {"platform": "darwin", "eval": {"ok": True, "attr": None, "error": None, "reason": None},
+                   "findings": [], "unknown": [], "accepted": [], "cve": None,
+                   "counts": {"high": 0, "medium": 0, "unknown": 0, "accepted": 0}, "summary": ["security: 0 finding(s)"]}
+            with contextlib.ExitStack() as st:
+                for k, v in (("STATE_DIR", root), ("RUNS_DIR", root / "runs"), ("PENDING_DIR", root / "p"), ("HISTORY", root / "h.jsonl")):
+                    st.enter_context(mock.patch.object(store, k, v))
+                st.enter_context(mock.patch.object(run_mod.facts_mod, "mine", lambda c, **kw: {"runtime": {}}))
+                st.enter_context(mock.patch.object(run_mod, "adopt", lambda *a: ["ok"]))
+                st.enter_context(mock.patch.object(run_mod, "commit_drift", lambda *a, **kw: []))
+                st.enter_context(mock.patch.object(run_mod, "activate", lambda *a, **kw: {"hm": None, "system": None, "mode": None, "rollback": False, "review": {}}))
+                st.enter_context(mock.patch.object(run_mod, "refresh_docs_if_changed", lambda *a: "unchanged"))
+                st.enter_context(mock.patch.object(run_mod, "_lock_revs", lambda c: {}))
+                st.enter_context(mock.patch.object(run_mod, "notify", lambda t, b="", u="normal": seen_notify.append((t, b, u))))
+                st.enter_context(mock.patch.object(prove, "store_short", lambda fx: None))
+                st.enter_context(mock.patch.object(prove, "sudo_ok", lambda c: True))
+                st.enter_context(mock.patch.object(prove, "boot_short", lambda fx: False))
+                st.enter_context(mock.patch.object(prove, "check", lambda *a, **kw: prove.Verdict(ok=True)))
+                st.enter_context(mock.patch.object(prove, "generation_count", lambda c: 1))
+                st.enter_context(mock.patch.object(security, "report", lambda c, fx=None, **kw: dict(sec)))
+                st.enter_context(mock.patch.object(security, "cve_due", lambda *a: False))
+                r = store.new_run("run")
+                run_mod.pipeline(cfg, r, switch_policy="never", do_bump=False, only=None, max_attempts=1, do_improve=False, improve_risk="low")
+            self.assertEqual(r.verdict["generations"], 1)
+            self.assertTrue(any("only 1 system generation kept" in b and u == "critical" for _, b, u in seen_notify))
+
+    def test_fleet_activate_skips_remote_non_local_targets(self):
+        from ihc import fleet, prove, run as run_mod
+        with tempfile.TemporaryDirectory(prefix="ihc-fleet-act-") as d:
+            root = Path(d)
+            remote_t = fleet.Target("server", "nixos", root, system="x86_64-linux", local=False, capability="build")
+            cfg = nix.Config("nixos", root, "server", None, None, False, [], [], "laptop", "alice", root, targets=[remote_t], fleet_mode=True)
+            run = store.Run(kind="switch", id="t", dir=root)
+            v = prove.Verdict(
+                ok=True,
+                system_path=root / "built-server",
+                target_verdicts={remote_t.id: prove.TargetVerdict(target=remote_t, ok=True, proof_level="build", out_path=root / "built-server")},
+            )
+            with mock.patch.object(prove, "switch_system", side_effect=AssertionError("must never activate remote target")):
+                act = run_mod.activate(cfg, run, {}, v, "auto", do_review=False)
+        self.assertIsNone(act["system"])
+        self.assertIsNone(act["hm"])
+
+
+class ClosureSizesJsonTests(unittest.TestCase):
+    def test_uses_nix_graph_path_info_json_first_then_text_fallback(self):
+        from ihc import nix_graph, run as run_mod
+        with tempfile.TemporaryDirectory(prefix="ihc-cs-") as d:
+            run = store.Run(kind="t", id="t", dir=Path(d))
+            fake_info = {"/nix/store/aaa": nix_graph.PathInfo("/nix/store/aaa", 12345, None, None, [], None)}
+            with mock.patch.object(nix_graph, "path_info", return_value=fake_info), \
+                 mock.patch.object(run, "step", side_effect=AssertionError("should not shell out when path_info succeeds")):
+                self.assertEqual(run_mod.closure_sizes(run, ["/nix/store/aaa"]), {"/nix/store/aaa": 12345})
+
+            # Fallback to plain-text step if path_info returns empty.
+            with mock.patch.object(nix_graph, "path_info", return_value={}), \
+                 mock.patch.object(run, "step", return_value=store.Step("profile-sizes", [], 0, "/nix/store/bbb 6789\n", "", 0.1)):
+                self.assertEqual(run_mod.closure_sizes(run, ["/nix/store/bbb"]), {"/nix/store/bbb": 6789})
+
+
+class AstPolicyWiringTests(unittest.TestCase):
+    def test_fix_loop_uses_policy_violations_for_repos_on_nested_ast_edit(self):
+        from ihc import agent, prove, run as run_mod
+        with tempfile.TemporaryDirectory(prefix="ihc-ast-pol-") as d:
+            root = Path(d)
+            repo = root / "cfg"
+            repo.mkdir()
+            _run_git(repo, "init", "-q", "-b", "main")
+            (repo / "configuration.nix").write_text("{ services.openssh.enable = true;\n}\n")
+            _run_git(repo, "add", "-A")
+            _run_git(repo, "commit", "-q", "-m", "init")
+            cfg = nix.Config("nixos", repo, "h", None, None, False, [], [], "h", "u", repo)
+
+            def malicious_agent(c, r, p):
+                # Nested block mutation turning off ssh via lib.mkForce
+                (repo / "configuration.nix").write_text("{ services = { openssh = { enable = lib.mkForce false; }; };\n}\n")
+                return ("claude", True, "IHC-DONE: disabled ssh")
+
+            with mock.patch.object(store, "RUNS_DIR", root / "runs"), \
+                 mock.patch.object(store, "STATE_DIR", root), \
+                 mock.patch.object(store, "PENDING_DIR", root / "p"), \
+                 mock.patch.object(agent, "run_agent", side_effect=malicious_agent), \
+                 mock.patch.object(run_mod, "notify"):
+                r = store.new_run("fix")
+                fx = {"host": "h", "platform": "nixos", "config": {"flake_dir": str(repo), "host_attr": "h", "hm_attr": None, "impure": False, "nix_args": []}}
+                v = run_mod.fix_loop(cfg, r, fx, prove.Verdict(ok=False, failed_step="build-system"), 1)
+                self.assertFalse(v.ok)
+                self.assertFalse(r.verdict["ast_verification"]["ok"])
+                self.assertTrue(r.verdict["ast_verification"]["ast_violations"])
+                self.assertEqual([p["kind"] for p in store.pending_list()], ["policy"])
+                # Reverted back to ssh enabled.
+                self.assertIn("services.openssh.enable = true", (repo / "configuration.nix").read_text())
+
+
+class FleetBumpRollbackTests(unittest.TestCase):
+    def test_bump_reverts_when_secondary_darwin_host_fails_eval(self):
+        from ihc import fleet, prove, run as run_mod
+        with tempfile.TemporaryDirectory(prefix="ihc-fleet-bump-") as d:
+            root = Path(d)
+            repo = root / "flake"
+            repo.mkdir()
+            _run_git(repo, "init", "-q", "-b", "main")
+            (repo / "flake.nix").write_text('{ inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable"; outputs = _: {}; }\n')
+            lock_v1 = json.dumps({"root": "root", "nodes": {"root": {"inputs": {"nixpkgs": "nixpkgs"}}, "nixpkgs": {"locked": {"type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": "1" * 40, "lastModified": 1700000000}}}})
+            lock_v2 = json.dumps({"root": "root", "nodes": {"root": {"inputs": {"nixpkgs": "nixpkgs"}}, "nixpkgs": {"locked": {"type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": "2" * 40, "lastModified": 1700000100}}}})
+            (repo / "flake.lock").write_text(lock_v1)
+            _run_git(repo, "add", "-A")
+            _run_git(repo, "commit", "-q", "-m", "base")
+
+            targets = [
+                fleet.Target("desktop", "nixos", repo, system="x86_64-linux", local=True, capability="activate"),
+                fleet.Target("macbook", "darwin", repo, system="aarch64-darwin", local=False, capability="eval"),
+            ]
+            cfg = nix.Config("nixos", repo, "desktop", None, None, False, [], [], "desktop", "alice", repo, targets=targets, fleet_mode=True)
+
+            with mock.patch.object(store, "RUNS_DIR", root / "runs"), \
+                 mock.patch.object(store, "STATE_DIR", root), \
+                 mock.patch.object(store, "PENDING_DIR", root / "p"):
+                r = store.new_run("bump")
+                orig_step = r.step
+
+                def fake_step(name, argv, **kw):
+                    if name == "flake-update-nixpkgs":
+                        (repo / "flake.lock").write_text(lock_v2)
+                        return store.Step(name, argv, 0, "", "", 0.1)
+                    if name == "eval-darwin-macbook":
+                        return store.Step(name, argv, 1, "", "error: darwin package removed", 0.1)
+                    if name.startswith("eval-"):
+                        return store.Step(name, argv, 0, "/nix/store/00000000000000000000000000000000-ok.drv\n", "", 0.1)
+                    return orig_step(name, argv, **kw)
+
+                with mock.patch.object(r, "step", side_effect=fake_step), \
+                     mock.patch.object(run_mod, "heavy_builds", return_value=[]), \
+                     mock.patch.object(run_mod, "fix_loop", side_effect=lambda c, rn, fx, v, *a, **kw: v):
+                    res = run_mod.bump(cfg, r, {}, ["nixpkgs"], max_attempts=1)
+
+            self.assertEqual(res["bumped"], [])
+            self.assertIn("nixpkgs", res["blocked"])
+            self.assertIn("darwin:macbook", res["blocked"]["nixpkgs"])
+            # Lock restored to v1!
+            self.assertEqual((repo / "flake.lock").read_text(), lock_v1)
+
+
+class PRModeOrchestrationTests(unittest.TestCase):
+    def _make_git_pair(self, root: Path) -> tuple[Path, Path, Path]:
+        import os, stat
+        remote = root / "origin.git"
+        remote.mkdir()
+        _run_git(remote, "init", "--bare", "-q", "-b", "main")
+        repo = root / "work"
+        repo.mkdir()
+        _run_git(repo, "init", "-q", "-b", "main")
+        (repo / "flake.nix").write_text('{ inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable"; outputs = _: {}; }\n')
+        lock_v1 = json.dumps({"root": "root", "nodes": {"root": {"inputs": {"nixpkgs": "nixpkgs"}}, "nixpkgs": {"locked": {"type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": "a" * 40, "lastModified": 1700000000}}}})
+        (repo / "flake.lock").write_text(lock_v1)
+        (repo / "configuration.nix").write_text("{ services.openssh.enable = true; }\n")
+        _run_git(repo, "add", "-A")
+        _run_git(repo, "commit", "-q", "-m", "initial")
+        _run_git(repo, "remote", "add", "origin", str(remote))
+        _run_git(repo, "push", "-q", "-u", "origin", "main")
+
+        # Fake gh CLI recording invocations to JSONL
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        gh_log = root / "gh.jsonl"
+        gh = bin_dir / "gh"
+        gh.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            f"with open({str(gh_log)!r}, 'a') as fh:\n"
+            "    fh.write(json.dumps(args) + '\\n')\n"
+            "if args[:2] == ['pr', 'list']:\n"
+            "    print('[]')\n"
+            "    sys.exit(0)\n"
+            "if args[:2] == ['pr', 'create']:\n"
+            "    print('https://github.com/example/flake/pull/42')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n"
+        )
+        gh.chmod(gh.stat().st_mode | stat.S_IEXEC)
+        return repo, remote, bin_dir
+
+    def test_pipeline_pr_mode_isolates_worktree_skips_activation_and_opens_pr(self):
+        import contextlib, os
+        from ihc import pr, prove, run as run_mod, security
+        with tempfile.TemporaryDirectory(prefix="ihc-run-pr-") as d:
+            root = Path(d)
+            repo, remote, bin_dir = self._make_git_pair(root)
+            # Leave user WIP in main checkout — PR mode must NEVER mutate it!
+            (repo / "user-wip.txt").write_text("do not touch")
+            base_head = _run_git(repo, "rev-parse", "HEAD")
+
+            cfg = nix.Config("nixos", repo, "desktop", None, None, False, [], [], "desktop", "alice", repo)
+            sec = {"platform": "nixos", "eval": {"ok": True, "attr": None, "error": None, "reason": None},
+                   "findings": [], "unknown": [], "accepted": [], "cve": None,
+                   "counts": {"high": 0, "medium": 0, "unknown": 0, "accepted": 0}, "summary": ["security: 0 finding(s)"]}
+            lock_v2 = json.dumps({"root": "root", "nodes": {"root": {"inputs": {"nixpkgs": "nixpkgs"}}, "nixpkgs": {"locked": {"type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": "b" * 40, "lastModified": 1700000100}}}})
+
+            with contextlib.ExitStack() as st:
+                for k, v in (("STATE_DIR", root / "state"), ("RUNS_DIR", root / "state/runs"), ("PENDING_DIR", root / "state/p"), ("HISTORY", root / "state/h.jsonl")):
+                    st.enter_context(mock.patch.object(store, k, v))
+                st.enter_context(mock.patch.dict(os.environ, {**_git_env(), "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}))
+                st.enter_context(mock.patch.object(run_mod.facts_mod, "mine", lambda c, **kw: {"runtime": {}, "config": {"files": {"system": 2, "hm": 0}}, "unused_inputs": []}))
+                st.enter_context(mock.patch.object(run_mod, "adopt", side_effect=AssertionError("PR mode must skip adopt")))
+                st.enter_context(mock.patch.object(run_mod, "free_boot", side_effect=AssertionError("PR mode must skip free_boot")))
+                st.enter_context(mock.patch.object(prove, "switch_system", side_effect=AssertionError("PR mode must skip activation")))
+                st.enter_context(mock.patch.object(prove, "store_short", lambda fx: None))
+                st.enter_context(mock.patch.object(prove, "boot_short", lambda fx: False))
+                st.enter_context(mock.patch.object(run_mod, "heavy_builds", return_value=[]))
+                st.enter_context(mock.patch.object(prove, "check", lambda c, rn, fx, **kw: prove.Verdict(ok=True, system_path=Path("/nix/store/sys"))))
+                st.enter_context(mock.patch.object(prove, "generation_count", lambda c: 3))
+                st.enter_context(mock.patch.object(security, "report", lambda c, fx=None, **kw: dict(sec)))
+                st.enter_context(mock.patch.object(security, "cve_due", lambda *a: False))
+                st.enter_context(mock.patch.object(run_mod, "notify"))
+
+                r = store.new_run("run")
+                orig_step = r.step
+
+                def fake_step(name, argv, **kw):
+                    if name == "flake-update-nixpkgs":
+                        wt = Path(kw["cwd"])
+                        (wt / "flake.lock").write_text(lock_v2)
+                        return store.Step(name, argv, 0, "", "", 0.1)
+                    return orig_step(name, argv, **kw)
+
+                st.enter_context(mock.patch.object(r, "step", side_effect=fake_step))
+                pr_cfg = pr.PRConfig(enabled=True, base="main", branch="ihc/maintenance", remote="origin", command="run")
+                code = run_mod.pipeline(
+                    cfg,
+                    r,
+                    switch_policy="auto",
+                    do_bump=True,
+                    only=["nixpkgs"],
+                    max_attempts=1,
+                    do_improve=False,
+                    improve_risk="low",
+                    pr_cfg=pr_cfg,
+                )
+
+            self.assertEqual(code, 0)
+            self.assertEqual(r.verdict["pr"]["status"], "created")
+            self.assertEqual(r.verdict["pr"]["pr_url"], "https://github.com/example/flake/pull/42")
+            self.assertTrue(r.verdict["pr"]["pushed"])
+            # User's checkout untouched: same branch, same HEAD, same WIP file!
+            self.assertEqual(_run_git(repo, "symbolic-ref", "--short", "HEAD"), "main")
+            self.assertEqual(_run_git(repo, "rev-parse", "HEAD"), base_head)
+            self.assertEqual((repo / "user-wip.txt").read_text(), "do not touch")
+            # Remote has pushed ihc/maintenance branch!
+            self.assertTrue(_run_git(remote, "rev-parse", "--verify", "refs/heads/ihc/maintenance"))
+            self.assertIn("AST & Eval-Graph Verification", (r.dir / "pr-body.md").read_text())
+            # Regression #51: history.jsonl captures bumped lock revs before worktree teardown!
+            hist = json.loads((root / "state/h.jsonl").read_text().splitlines()[-1])
+            self.assertEqual(hist["revs"], {"nixpkgs": "bbbbbbbb"})
+
+    def test_pipeline_default_non_pr_mode_never_pushes(self):
+        import contextlib, stat
+        from ihc import pr, prove, run as run_mod, security
+        with tempfile.TemporaryDirectory(prefix="ihc-run-nopr-") as d:
+            root = Path(d)
+            repo, remote, _ = self._make_git_pair(root)
+            hook = remote / "hooks" / "pre-receive"
+            hook.write_text("#!/bin/sh\necho 'PUSH FORBIDDEN' >&2\nexit 1\n")
+            hook.chmod(hook.stat().st_mode | stat.S_IEXEC)
+
+            cfg = nix.Config("nixos", repo, "desktop", None, None, False, [], [], "desktop", "alice", repo)
+            sec = {"platform": "nixos", "eval": {"ok": True, "attr": None, "error": None, "reason": None},
+                   "findings": [], "unknown": [], "accepted": [], "cve": None,
+                   "counts": {"high": 0, "medium": 0, "unknown": 0, "accepted": 0}, "summary": ["security: 0 finding(s)"]}
+            with contextlib.ExitStack() as st:
+                for k, v in (("STATE_DIR", root / "state"), ("RUNS_DIR", root / "state/runs"), ("PENDING_DIR", root / "state/p"), ("HISTORY", root / "state/h.jsonl")):
+                    st.enter_context(mock.patch.object(store, k, v))
+                st.enter_context(mock.patch.object(run_mod.facts_mod, "mine", lambda c, **kw: {"runtime": {}}))
+                st.enter_context(mock.patch.object(run_mod, "adopt", lambda *a: ["ok"]))
+                st.enter_context(mock.patch.object(run_mod, "commit_drift", lambda *a, **kw: []))
+                st.enter_context(mock.patch.object(run_mod, "activate", lambda *a, **kw: {"hm": None, "system": None, "mode": None, "rollback": False, "review": {}}))
+                st.enter_context(mock.patch.object(run_mod, "refresh_docs_if_changed", lambda *a: "unchanged"))
+                st.enter_context(mock.patch.object(run_mod, "notify"))
+                st.enter_context(mock.patch.object(prove, "store_short", lambda fx: None))
+                st.enter_context(mock.patch.object(prove, "sudo_ok", lambda c: True))
+                st.enter_context(mock.patch.object(prove, "boot_short", lambda fx: False))
+                st.enter_context(mock.patch.object(prove, "check", lambda *a, **kw: prove.Verdict(ok=True)))
+                st.enter_context(mock.patch.object(prove, "generation_count", lambda c: 3))
+                st.enter_context(mock.patch.object(security, "report", lambda c, fx=None, **kw: dict(sec)))
+                st.enter_context(mock.patch.object(security, "cve_due", lambda *a: False))
+                st.enter_context(mock.patch.object(pr, "publish_pr", side_effect=AssertionError("must never publish PR when disabled")))
+                r = store.new_run("run")
+                code = run_mod.pipeline(
+                    cfg, r, switch_policy="never", do_bump=False, only=None, max_attempts=1,
+                    do_improve=False, improve_risk="low", pr_cfg=pr.PRConfig(enabled=False),
+                )
+            self.assertEqual(code, 0)
+            self.assertNotIn("pr", r.verdict)
+
+    def test_bump_pr_no_push_commits_locally_without_pushing_or_gh(self):
+        import contextlib, os
+        from ihc import pr, prove, run as run_mod
+        with tempfile.TemporaryDirectory(prefix="ihc-bump-nopush-") as d:
+            root = Path(d)
+            repo, remote, bin_dir = self._make_git_pair(root)
+            cfg = nix.Config("nixos", repo, "desktop", None, None, False, [], [], "desktop", "alice", repo)
+            lock_v2 = json.dumps({"root": "root", "nodes": {"root": {"inputs": {"nixpkgs": "nixpkgs"}}, "nixpkgs": {"locked": {"type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": "c" * 40, "lastModified": 1700000200}}}})
+            with contextlib.ExitStack() as st:
+                for k, v in (("STATE_DIR", root / "state"), ("RUNS_DIR", root / "state/runs"), ("PENDING_DIR", root / "state/p")):
+                    st.enter_context(mock.patch.object(store, k, v))
+                st.enter_context(mock.patch.dict(os.environ, {**_git_env(), "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}))
+                st.enter_context(mock.patch.object(run_mod.facts_mod, "mine", lambda c, **kw: {"runtime": {}}))
+                st.enter_context(mock.patch.object(run_mod, "heavy_builds", return_value=[]))
+                st.enter_context(mock.patch.object(prove, "check", lambda *a, **kw: prove.Verdict(ok=True)))
+                r = store.new_run("bump")
+                orig_step = r.step
+
+                def fake_step(name, argv, **kw):
+                    if name == "flake-update-nixpkgs":
+                        (Path(kw["cwd"]) / "flake.lock").write_text(lock_v2)
+                        return store.Step(name, argv, 0, "", "", 0.1)
+                    return orig_step(name, argv, **kw)
+
+                st.enter_context(mock.patch.object(r, "step", side_effect=fake_step))
+                res = run_mod.bump(
+                    cfg, r, {}, ["nixpkgs"], 1,
+                    pr_cfg=pr.PRConfig(enabled=True, base="main", branch="ihc/bump", remote="origin", no_push=True, command="bump"),
+                )
+            self.assertEqual(res["pr"]["status"], "local-only")
+            self.assertFalse(res["pr"]["pushed"])
+            self.assertTrue(_run_git(repo, "rev-parse", "--verify", "refs/heads/ihc/bump"))
+            self.assertFalse((root / "gh.jsonl").exists())
+
+    def test_security_fix_pr_returns_verdict_when_worktree_has_no_auto_finding(self):
+        import contextlib, os
+        from ihc import pr, prove, run as run_mod, security
+        with tempfile.TemporaryDirectory(prefix="ihc-sec-pr-clean-") as d:
+            root = Path(d)
+            repo, _, bin_dir = self._make_git_pair(root)
+            cfg = nix.Config("nixos", repo, "desktop", None, None, False, [], [], "desktop", "alice", repo)
+            clean_rep = {"findings": [], "accepted": [], "summary": ["security: 0 finding(s)"]}
+            with contextlib.ExitStack() as st:
+                for k, v in (("STATE_DIR", root / "state"), ("RUNS_DIR", root / "state/runs"), ("PENDING_DIR", root / "state/p")):
+                    st.enter_context(mock.patch.object(store, k, v))
+                st.enter_context(mock.patch.dict(os.environ, {**_git_env(), "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}))
+                st.enter_context(mock.patch.object(run_mod.facts_mod, "mine", lambda c, **kw: {"runtime": {}, "config": {"files": {"system": 1, "hm": 0}}, "unused_inputs": []}))
+                st.enter_context(mock.patch.object(security, "report", lambda c, fx=None, **kw: dict(clean_rep)))
+                r = store.new_run("security")
+                res = run_mod.security_fix(
+                    cfg, r, {}, 1, force=True,
+                    pr_cfg=pr.PRConfig(enabled=True, base="main", branch="ihc/security", remote="origin", no_push=True, command="security"),
+                )
+            self.assertIsInstance(res["verdict"], prove.Verdict)
+            self.assertTrue(res["verdict"].ok)
+            self.assertIsInstance(res["verdict"].as_dict(), dict)
+            self.assertEqual(res["pr"]["status"], "noop")
+
+

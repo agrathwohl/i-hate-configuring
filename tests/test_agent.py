@@ -208,3 +208,288 @@ class LimitedProbeTests(unittest.TestCase):
         kinds = [c[0] for c in calls]
         self.assertNotIn("pending", kinds)
         self.assertEqual(calls[0][1][0], "Agent usage limit hit")
+
+
+class AstPolicyViolationsTests(unittest.TestCase):
+    def test_comments_and_strings_do_not_trigger_false_positives(self):
+        diff = (
+            "+++ b/configuration.nix\n"
+            '+  # system.stateVersion = "25.05";\n'
+            "+  /* services.openssh.enable = false; */\n"
+            '+  meta.description = "do not set allowInsecure or system.primaryUser";\n'
+        )
+        self.assertEqual(agent.policy_violations(diff, invariants=["services.openssh.enable"]), [])
+
+    def test_nested_blocks_and_mkforce_mutations_are_caught(self):
+        cases = [
+            (
+                "+++ b/configuration.nix\n"
+                "+  services.openssh.enable = lib.mkForce false;\n",
+                "ssh must stay on",
+            ),
+            (
+                "+++ b/configuration.nix\n"
+                "+  services = { openssh = lib.mkForce { enable = false; }; };\n",
+                "ssh must stay on",
+            ),
+            (
+                "+++ b/configuration.nix\n"
+                "+  services.openssh.enable = lib.mkOverride 0 false;\n",
+                "ssh must stay on",
+            ),
+            (
+                "+++ b/configuration.nix\n"
+                "+  nixpkgs = { config = { allowInsecure = lib.mkDefault true; }; };\n",
+                "insecure-package gating",
+            ),
+            (
+                "+++ b/darwin-configuration.nix\n"
+                '+  system.primaryUser = "other";\n',
+                "system.primaryUser",
+            ),
+            (
+                "+++ b/darwin-configuration.nix\n"
+                '+  system = { primaryUser = lib.mkForce "other"; };\n',
+                "system.primaryUser",
+            ),
+        ]
+        for diff, expected in cases:
+            viols = agent.policy_violations(diff, invariants=["services.openssh.enable"])
+            self.assertTrue(any(expected in v for v in viols), f"{diff!r} -> {viols!r}")
+
+    def test_context_hunk_with_leading_closer_and_untouched_protected_context(self):
+        # Context contains untouched stateVersion (must NOT flag), while nested openssh flips true -> false (MUST flag)
+        diff = (
+            "+++ b/configuration.nix\n"
+            "@@ -10,6 +10,6 @@\n"
+            "   };\n"
+            '   system.stateVersion = "24.05";\n'
+            "   services.openssh = {\n"
+            "-    enable = true;\n"
+            "+    enable = false;\n"
+            "   };\n"
+        )
+        viols = agent.policy_violations(diff, invariants=["services.openssh.enable"])
+        self.assertTrue(any("ssh must stay on" in v for v in viols), viols)
+        self.assertFalse(any("stateVersion" in v for v in viols), viols)
+
+    def test_hunk_with_unclosed_list_preamble_still_catches_violation(self):
+        diff = (
+            "+++ b/configuration.nix\n"
+            "@@ -20,4 +20,5 @@\n"
+            "     vim\n"
+            "     git\n"
+            "   ];\n"
+            "+  services.openssh.enable = false;\n"
+            " }\n"
+        )
+        viols = agent.policy_violations(diff, invariants=["services.openssh.enable"])
+        self.assertTrue(any("ssh must stay on" in v for v in viols), viols)
+        self.assertTrue(any("GOALS invariant" in v for v in viols), viols)
+
+    def test_hunk_with_unclosed_paren_preamble_still_catches_violation(self):
+        diff = (
+            "+++ b/configuration.nix\n"
+            "@@ -30,3 +30,4 @@\n"
+            '     "foo"\n'
+            "   );\n"
+            '+  system.stateVersion = "25.05";\n'
+            " }\n"
+        )
+        viols = agent.policy_violations(diff)
+        self.assertTrue(any("stateVersion" in v for v in viols), viols)
+
+    def test_nested_flake_pin_move_is_caught(self):
+        diff = (
+            "+++ b/flake.nix\n"
+            "   inputs = {\n"
+            "     x = {\n"
+            '-      url = "github:a/b/0123456789abcdef0123456789abcdef01234567";\n'
+            '+      url = "github:a/b/fedcba9876543210fedcba9876543210fedcba98";\n'
+            "     };\n"
+            "   };\n"
+        )
+        viols = agent.policy_violations(diff)
+        self.assertTrue(any("pin" in v for v in viols), viols)
+
+
+class PolicyViolationsForReposTests(unittest.TestCase):
+    def _init_repo(self, root, files):
+        import subprocess
+        env = {
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@t",
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        }
+        git = lambda *a: subprocess.run(["git", "-C", str(root), *a], check=True, capture_output=True, env=env)
+        git("init", "-q")
+        for rel, content in files.items():
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content)
+        git("add", "-A")
+        git("commit", "-q", "-m", "base")
+
+    def test_full_file_ast_diff_catches_deep_nested_and_let_mutations_and_ignores_comments(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            base_cfg = (
+                "{ lib, ... }:\n"
+                "let\n"
+                "  sshOn = true;\n"
+                "in {\n"
+                '  system.stateVersion = "24.05";\n'
+                "  services = {\n"
+                "    openssh = {\n"
+                "      settings.PasswordAuthentication = false;\n"
+                "      settings.PermitRootLogin = \"no\";\n"
+                "      openFirewall = true;\n"
+                "      enable = sshOn;\n"
+                "    };\n"
+                "  };\n"
+                "}\n"
+            )
+            self._init_repo(repo, {"configuration.nix": base_cfg})
+            cfg = nix.Config("nixos", repo, "h", None, None, False, [], [], "h", "u", repo)
+
+            # 1. Comment-only edit -> clean report
+            (repo / "configuration.nix").write_text(base_cfg + "# system.stateVersion = \"25.05\";\n")
+            viols, rep = agent.policy_violations_for_repos(cfg, invariants=["services.openssh.enable"])
+            self.assertEqual(viols, [])
+            self.assertEqual(rep["files_checked"], 1)
+            self.assertEqual(rep["eval_source"], "skipped")
+            self.assertTrue(rep["ok"])
+
+            # 2. Mutating let-bound variable that disables nested services.openssh.enable -> caught!
+            (repo / "configuration.nix").write_text(base_cfg.replace("sshOn = true;", "sshOn = false;"))
+            viols, rep = agent.policy_violations_for_repos(cfg, invariants=["services.openssh.enable"])
+            self.assertTrue(any("ssh must stay on" in v for v in viols), viols)
+            self.assertFalse(rep["ok"])
+
+            # 3. Dotted-to-nested reformat without changing values -> clean!
+            reformatted = (
+                '{ lib, ... }: {\n'
+                '  system = { stateVersion = "24.05"; };\n'
+                '  services.openssh.settings.PasswordAuthentication = false;\n'
+                '  services.openssh.settings.PermitRootLogin = "no";\n'
+                '  services.openssh.openFirewall = true;\n'
+                '  services.openssh.enable = true;\n'
+                '}\n'
+            )
+            (repo / "configuration.nix").write_text(reformatted)
+            viols, rep = agent.policy_violations_for_repos(cfg, invariants=["services.openssh.enable"])
+            self.assertEqual(viols, [])
+            self.assertTrue(rep["ok"])
+
+    def test_repo_policy_catches_protected_file_and_flake_pin_move(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            base_flake = (
+                '{\n'
+                '  inputs.pinned.url = "github:a/b/0123456789abcdef0123456789abcdef01234567";\n'
+                '  outputs = { ... }: { };\n'
+                '}\n'
+            )
+            self._init_repo(repo, {
+                "flake.nix": base_flake,
+                "hardware-configuration.nix": "{ ... }: { }\n",
+            })
+            cfg = nix.Config("nixos", repo, "h", None, None, False, [], [], "h", "u", repo)
+            (repo / "flake.nix").write_text(
+                base_flake.replace(
+                    "0123456789abcdef0123456789abcdef01234567",
+                    "fedcba9876543210fedcba9876543210fedcba98",
+                )
+            )
+            (repo / "hardware-configuration.nix").write_text("{ ... }: { boot.kernelParams = [ ]; }\n")
+            viols, rep = agent.policy_violations_for_repos(cfg)
+            self.assertTrue(any("protected file" in v for v in viols), viols)
+            self.assertTrue(any("pin" in v for v in viols), viols)
+            self.assertEqual(rep["files_checked"], 2)
+            self.assertFalse(rep["ok"])
+
+    def test_eval_snapshots_and_report_schema(self):
+        import tempfile
+        from pathlib import Path
+        from ihc import nix_graph
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            self._init_repo(repo, {"configuration.nix": '{ ... }: { system.primaryUser = "alice"; }\n'})
+            cfg = nix.Config("darwin", repo, "mac", None, None, False, [], [], "mac", "alice", repo)
+
+            before = nix_graph.OptionSnapshot(
+                attr="darwinConfigurations.mac",
+                ok=True,
+                values={
+                    "services.pipewire.enable": True,
+                    "services.openssh.enable": True,
+                    "system.primaryUser": "alice",
+                },
+            )
+            after = nix_graph.OptionSnapshot(
+                attr="darwinConfigurations.mac",
+                ok=True,
+                values={
+                    "services.pipewire.enable": False,
+                    "services.openssh.enable": True,
+                    "system.primaryUser": "bob",
+                },
+            )
+            viols, rep = agent.policy_violations_for_repos(
+                cfg,
+                invariants=["services.pipewire.enable"],
+                before_eval=before,
+                after_eval=after,
+            )
+            self.assertEqual(rep["eval_source"], "eval")
+            self.assertIn("services.pipewire.enable", rep["eval_invariants_checked"])
+            self.assertTrue(any("services.pipewire.enable" in v for v in rep["eval_violations"]), rep)
+            self.assertTrue(any("system.primaryUser" in v for v in rep["eval_violations"]), rep)
+            self.assertEqual(viols, sorted(rep["eval_violations"]))
+            self.assertFalse(rep["ok"])
+
+
+class PlatformAndFleetPromptTests(unittest.TestCase):
+    def test_darwin_prompts_use_launchd_and_log_show_and_forbid_push_gh(self):
+        from pathlib import Path
+        cfg = nix.Config("darwin", Path("/tmp/mac"), "macbook", "alice", None, False, [], [], "macbook", "alice", Path("/tmp/mac"))
+        ask_p = agent.ask_prompt(cfg, ["platform=darwin"], "yabai stopped tiling")
+        rev_p = agent.review_prompt(cfg, ["platform=darwin"], "system", "launchd diff")
+        fix_p = agent.fix_prompt(cfg, ["platform=darwin"], "build-system", "system", "eval error")
+
+        for prompt in (ask_p, rev_p):
+            self.assertIn("launchctl print", prompt)
+            self.assertIn("log show", prompt)
+            self.assertIn("~/Library/Logs", prompt)
+            self.assertNotIn("systemctl", prompt)
+            self.assertNotIn("journalctl", prompt)
+
+        for prompt in (fix_p, ask_p, rev_p):
+            self.assertIn("git push", prompt)
+            self.assertIn("gh", prompt)
+            self.assertIn("system.primaryUser", prompt)
+
+    def test_fleet_prompts_list_all_selected_target_build_attrs(self):
+        from pathlib import Path
+        from ihc import fleet
+        repo = Path("/tmp/fleet-cfg")
+        targets = [
+            fleet.Target(name="desktop", kind="nixos", flake_dir=repo, system="x86_64-linux", local=True, capability="activate"),
+            fleet.Target(name="pi", kind="nixos", flake_dir=repo, system="aarch64-linux", local=False, capability="eval"),
+            fleet.Target(name="macbook", kind="darwin", flake_dir=repo, system="aarch64-darwin", local=False, capability="eval"),
+            fleet.Target(name="alice@desktop", kind="home-manager", flake_dir=repo, system="x86_64-linux", local=True, capability="activate"),
+        ]
+        cfg = nix.Config("nixos", repo, "desktop", "alice@desktop", None, False, [], [], "desktop", "alice", repo)
+        cfg.targets = targets  # type: ignore[attr-defined]
+        fix_p = agent.fix_prompt(cfg, ["fleet=4"], "eval-nixos:pi", "nixos:pi", "error on pi")
+        ask_p = agent.ask_prompt(cfg, ["fleet=4"], "broken across fleet")
+        for prompt in (fix_p, ask_p):
+            for t in targets:
+                self.assertIn(t.build_attr, prompt)
+

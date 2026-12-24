@@ -11,7 +11,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from fixture_helpers import make_config, make_nixos_tmp
+try:
+    from fixture_helpers import make_config, make_nixos_tmp
+except ModuleNotFoundError:
+    from tests.fixture_helpers import make_config, make_nixos_tmp
 from ihc import docs, facts, nix, security, store
 
 FIXTURE_SECRET_SYSTEM = "EXAMPLE-NOT-A-REAL-KEY-000000"
@@ -63,9 +66,18 @@ class CheckTableTests(unittest.TestCase):
                 self.assertTrue(c["unsafe"][1] and all(isinstance(v, str) for v in c["unsafe"][1]), check_id)
             else:
                 self.assertIn(c["unsafe"], {"true", "false", "nonempty"}, check_id)
-            for key in ("unsafe_re", "anchor_re"):
-                if c[key]:
-                    re.compile(c[key])
+            for key in ("unsafe_ast", "anchor_ast"):
+                specs = c[key]
+                if specs is not None:
+                    self.assertIsInstance(specs, tuple, f"{check_id}.{key}")
+                    self.assertTrue(specs, f"{check_id}.{key}")
+                    for pat, pred in specs:
+                        self.assertIsInstance(pat, tuple, f"{check_id}.{key}")
+                        self.assertTrue(pat and all(isinstance(seg, str) and seg for seg in pat), f"{check_id}.{key}")
+                        if isinstance(pred, tuple):
+                            self.assertIn(pred[0], {"in", "eq"}, f"{check_id}.{key}")
+                        else:
+                            self.assertIn(pred, {"true", "false", "any", "nonnull", "nonempty_list"}, f"{check_id}.{key}")
             blob = " ".join(str(v) for v in c.values())
             self.assertNotIn("/nix/store", blob, check_id)
             self.assertNotIn("~", blob, check_id)
@@ -789,8 +801,21 @@ class PipelineSecurityWiringTests(unittest.TestCase):
 
 class ImportOrderTests(unittest.TestCase):
     def test_every_import_order_works(self):
-        for stmt in ("import ihc.security, ihc.facts", "import ihc.facts, ihc.security", "import ihc.cli",
-                     "import ihc.run"):
+        orders = (
+            "import ihc.security, ihc.facts",
+            "import ihc.facts, ihc.security",
+            "import ihc.cli",
+            "import ihc.run",
+            "import ihc.nix_ast",
+            "import ihc.nix_graph",
+            "import ihc.darwin",
+            "import ihc.fleet",
+            "import ihc.pr",
+            "import ihc.nix_ast, ihc.nix_graph, ihc.darwin, ihc.fleet, ihc.pr, ihc.security, ihc.facts",
+            "import ihc.security, ihc.nix_ast, ihc.nix_graph, ihc.darwin, ihc.fleet, ihc.pr",
+            "import ihc.pr, ihc.fleet, ihc.darwin, ihc.nix_graph, ihc.nix_ast",
+        )
+        for stmt in orders:
             p = subprocess.run([sys.executable, "-c", stmt], capture_output=True, text=True,
                                cwd=str(Path(__file__).resolve().parent.parent))
             self.assertEqual(p.returncode, 0, "%s -> %s" % (stmt, p.stderr))
@@ -1107,3 +1132,565 @@ class CveRemediateTests(unittest.TestCase):
         self.assertFalse(out["fixed"])
         self.assertNotIn("verdict", out)
         self.assertTrue(seen.get("reverted"))
+
+
+class AstSecurityMatcherTests(unittest.TestCase):
+    """AST-based config_findings, anchor_findings, and insecure_entry_findings: comment immune,
+    handles nested blocks, mkForce/mkDefault/mkIf, and import-nixpkgs config attrsets."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="ihc-security-ast-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def write(self, name: str, text: str) -> Path:
+        p = self.tmp / name
+        p.write_text(text)
+        return p
+
+    def test_comments_and_strings_never_trigger_config_findings(self):
+        p = self.write("c.nix", """
+{ lib, ... }:
+{
+  # networking.firewall.enable = false;
+  /*
+    services.openssh.settings.PasswordAuthentication = true;
+    security.sudo.wheelNeedsPassword = false;
+    nixpkgs.config.allowInsecure = true;
+    nixpkgs.config.permittedInsecurePackages = [ "old-1.0" ];
+    nix.settings.require-sigs = false;
+    nix.settings.accept-flake-config = true;
+  */
+  system.nixos.label = "networking.firewall.enable = false";
+  nixpkgs.config.permittedInsecurePackages = [ ];
+  networking.firewall.enable = true;
+  nixpkgs.config.allowInsecure = false;
+}
+""")
+        self.assertEqual(security.config_findings([p], []), [])
+
+    def test_nested_blocks_and_mkforce_are_detected(self):
+        p = self.write("nested.nix", """
+{ lib, ... }:
+{
+  networking = {
+    firewall = lib.mkForce {
+      enable = false;
+    };
+  };
+  services = {
+    openssh = {
+      settings = {
+        PasswordAuthentication = lib.mkDefault true;
+        PermitRootLogin = lib.mkForce "yes";
+      };
+    };
+    displayManager = {
+      autoLogin = {
+        enable = lib.mkIf true true;
+      };
+    };
+  };
+  nixpkgs = {
+    config = {
+      allowInsecure = lib.mkForce true;
+      permittedInsecurePackages = [ "legacy-0.1" ];
+    };
+  };
+  nix = {
+    settings = {
+      "require-sigs" = lib.mkForce false;
+      "accept-flake-config" = true;
+    };
+  };
+}
+""")
+        found = security.config_findings([p], [])
+        self.assertEqual(
+            sorted(ids(found)),
+            [
+                "autologin_enabled",
+                "firewall_disabled",
+                "insecure_gating_disabled",
+                "nix_accept_flake_config",
+                "nix_require_sigs_disabled",
+                "permitted_insecure_packages",
+                "sshd_password_auth",
+                "sshd_permit_root_login",
+            ],
+        )
+
+    def test_import_nixpkgs_config_attrset_detected(self):
+        p = self.write("overlay.nix", """
+{ inputs, ... }:
+let
+  myPkgs = import inputs.nixpkgs {
+    system = "x86_64-linux";
+    config = {
+      allowInsecure = true;
+      permittedInsecurePackages = [
+        "old-openssl-1.0"
+      ];
+    };
+  };
+in { environment.systemPackages = [ myPkgs.hello ]; }
+""")
+        found = security.config_findings([p], [])
+        self.assertIn("insecure_gating_disabled", ids(found))
+        self.assertIn("permitted_insecure_packages", ids(found))
+        entries = security.insecure_entry_findings(["old-openssl-1.0"], [p])
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["line"], 9)
+
+    def test_anchor_findings_uses_ast_and_ignores_comments(self):
+        p = self.write("anchor.nix", """
+{ lib, ... }:
+{
+  # services.openssh.enable = true;
+  /* nix.settings.trusted-users = [ "root" "alice" ]; */
+  services = {
+    openssh = {
+      enable = lib.mkDefault true;
+    };
+  };
+  users.users.alice = {
+    extraGroups = [
+      "wheel"
+      "docker"
+    ];
+  };
+  nix = {
+    settings = {
+      "trusted-users" = [ "root" "alice" ];
+    };
+  };
+}
+""")
+        ef, _ = security.eval_findings(
+            probe_values(
+                sshd_password_auth=True,
+                root_equivalent_group_users=["docker=alice"],
+                nix_trusted_users_beyond_root=["alice"],
+            ),
+            "nixos",
+        )
+        anchored = {f["id"]: (f["file"], f["line"]) for f in security.anchor_findings(ef, probe_values(root_equivalent_group_users=["docker=alice"]), [p], [])}
+        self.assertEqual(anchored["sshd_password_auth"], (str(p), 8))
+        self.assertEqual(anchored["root_equivalent_group"], (str(p), 14))
+        self.assertEqual(anchored["nix_trusted_users_beyond_root"], (str(p), 19))
+
+    def test_insecure_entry_ignores_unrelated_string_outside_permitted_list(self):
+        p = self.write("unrelated.nix", """
+{
+  description = "mentions example-pkg-1.2.3 in prose";
+  environment.etc."note".text = "example-pkg-1.2.3";
+}
+""")
+        self.assertEqual(security.insecure_entry_findings(["example-pkg-1.2.3"], [p]), [])
+
+
+class AstFetchPinningTests(unittest.TestCase):
+    """AST fetch pinning kills the 3-line window heuristic in both directions."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="ihc-security-astfetch-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def write(self, text: str) -> list[Path]:
+        p = self.tmp / "f.nix"
+        p.write_text(text)
+        return [p]
+
+    def test_hashed_fetch_spanning_more_than_three_lines_is_pinned(self):
+        files = self.write("""
+{ pkgs, ... }:
+{
+  a = builtins.fetchTarball {
+    name = "my-source";
+    # line 1
+    # line 2
+    # line 3
+    # line 4
+    url = "https://example.invalid/src.tar.gz";
+    sha256 = "0000000000000000000000000000000000000000000000000000";
+  };
+  b = pkgs.fetchFromGitHub {
+    owner = "example";
+    repo = "tool";
+    rev = "v1.2.3";
+    fetchSubmodules = false;
+    sparseCheckout = [ ];
+    hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+  };
+  c = pkgs.fetchurl {
+    name = "artifact";
+    url = "https://example.invalid/a.bin";
+    curlOptsList = [ "-L" ];
+    downloadToTemp = false;
+    hash = "sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+  };
+}
+""")
+        self.assertEqual(security.fetch_findings(files), [])
+
+    def test_unpinned_fetch_not_masked_by_nearby_sibling_sha256_and_catches_fetchfromgithub(self):
+        files = self.write("""
+{ pkgs, ... }:
+{
+  unpinned1 = builtins.fetchTarball "https://example.invalid/rolling.tar.gz";
+  unrelated = { sha256 = "0000000000000000000000000000000000000000000000000000"; };
+  unpinned2 = pkgs.fetchFromGitHub {
+    owner = "example";
+    repo = "rolling";
+    rev = "main";
+  };
+  unpinned3 = pkgs.fetchurl {
+    url = "https://example.invalid/file";
+    hash = "";
+  };
+  # pkgs.fetchFromGitHub { owner = "ignored"; repo = "commented"; rev = "main"; };
+}
+""")
+        found = security.fetch_findings(files)
+        self.assertEqual(ids(found), ["unpinned_remote_fetch"] * 3)
+        self.assertEqual([f["line"] for f in found], [4, 6, 11])
+
+
+class AstHmSshMultilineTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="ihc-security-astssh-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def write(self, text: str) -> list[Path]:
+        p = self.tmp / "ssh.nix"
+        p.write_text(text)
+        return [p]
+
+    def test_multiline_indented_string_exact_line_numbers_and_comment_immunity(self):
+        files = self.write("""{ lib, ... }:
+{
+  # programs.ssh.forwardAgent = true;
+  /* programs.ssh.extraConfig = "StrictHostKeyChecking no"; */
+  programs = {
+    ssh = {
+      extraConfig = ''
+        Host ephemeral
+          # StrictHostKeyChecking no
+          UserKnownHostsFile /dev/null
+          ForwardAgent yes
+      '';
+      matchBlocks = {
+        bastion = {
+          forwardAgent = lib.mkForce true;
+        };
+      };
+    };
+  };
+}
+""")
+        found = security.hm_ssh_findings(files)
+        self.assertEqual(ids(found), ["hm_ssh_client_weakened"] * 3)
+        self.assertEqual(sorted(f["line"] for f in found), [10, 11, 15])
+
+
+class ProbeNixGraphTests(unittest.TestCase):
+    def test_probe_routes_through_nix_graph_eval_apply(self):
+        cfg = nix.Config("nixos", Path("/tmp/fake-flake"), "host.with.dot", None, None, False, [], [], "host", "u", Path("/tmp/fake-flake"))
+        with mock.patch.object(security.nix_graph, "eval_apply", return_value=(probe_values(), "")) as m_eval:
+            vals, err = security.probe(cfg)
+        self.assertEqual(err, "")
+        self.assertIsInstance(vals, dict)
+        m_eval.assert_called_once()
+        args, kwargs = m_eval.call_args
+        self.assertEqual(args[0], Path("/tmp/fake-flake"))
+        self.assertEqual(args[1], '/tmp/fake-flake#nixosConfigurations."host.with.dot"')
+        self.assertEqual(args[2], security.PROBE_EXPR)
+
+    def test_deriver_coverage_uses_nix_graph_path_info(self):
+        fake_info = {
+            "/nix/store/aaa-foo": security.nix_graph.PathInfo("/nix/store/aaa-foo", 100, 100, "/nix/store/aaa-foo.drv", [], None),
+            "/nix/store/bbb-bar": security.nix_graph.PathInfo("/nix/store/bbb-bar", 100, 100, None, [], None),
+            "/nix/store/ccc-baz": security.nix_graph.PathInfo("/nix/store/ccc-baz", 100, 100, "/nix/store/ccc-baz.drv", [], None),
+        }
+        with mock.patch.object(security.nix_graph, "path_info", return_value=fake_info) as m_pi:
+            cov = security.deriver_coverage([Path("/nix/store/aaa-foo")])
+        self.assertEqual(cov, (2, 3))
+        m_pi.assert_called_once_with([Path("/nix/store/aaa-foo")], recursive=True, closure_size=False)
+
+    @unittest.skipUnless(shutil.which("nix"), "nix binary not installed")
+    def test_probe_expr_evaluates_offline_on_synthetic_darwin_and_nixos_flake(self):
+        tmp = Path(tempfile.mkdtemp(prefix="ihc-sec-real-eval-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "flake.nix").write_text("""
+{
+  outputs = { self }: {
+    darwinConfigurations.macbook = {
+      config = {
+        nix.settings = {
+          trusted-users = [ "root" "alice" ];
+          require-sigs = false;
+          accept-flake-config = false;
+        };
+        system.defaults.loginwindow = {
+          GuestEnabled = true;
+          autoLoginUser = "alice";
+        };
+        networking.applicationFirewall.enable = false;
+      };
+    };
+  };
+}
+""")
+        val, err = security.nix_graph.eval_apply(
+            tmp,
+            f"{tmp}#darwinConfigurations.macbook",
+            security.PROBE_EXPR,
+            offline=True,
+        )
+        self.assertEqual(err, "")
+        self.assertIsInstance(val, dict)
+        self.assertIs(val["darwin_guest_enabled"], True)
+        self.assertIs(val["darwin_autologin_enabled"], True)
+        self.assertIs(val["darwin_alf_disabled"], True)
+        self.assertEqual(val["nix_trusted_users_beyond_root"], ["alice"])
+        self.assertIs(val["nix_require_sigs"], False)
+        f, u = security.eval_findings(val, "darwin")
+        self.assertEqual(
+            sorted(ids(f)),
+            [
+                "darwin_alf_disabled",
+                "darwin_autologin_enabled",
+                "darwin_guest_enabled",
+                "nix_require_sigs_disabled",
+                "nix_trusted_users_beyond_root",
+            ],
+        )
+
+
+class DarwinSecurityTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="ihc-security-darwin-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_darwin_eval_findings_and_platform_gate(self):
+        vals = probe_values(
+            darwin_guest_enabled=True,
+            darwin_autologin_enabled=True,
+            darwin_alf_disabled=True,
+        )
+        f_dar, u_dar = security.eval_findings(vals, "darwin")
+        self.assertEqual(
+            sorted(ids(f_dar)),
+            ["darwin_alf_disabled", "darwin_autologin_enabled", "darwin_guest_enabled"],
+        )
+        self.assertEqual(u_dar, [])
+        # NixOS must ignore darwin-only checks
+        f_nix, u_nix = security.eval_findings(vals, "nixos")
+        self.assertEqual(f_nix, [])
+        self.assertEqual(u_nix, [])
+
+        # Absent darwin values are reported as unknown, never clean
+        f_abs, u_abs = security.eval_findings(probe_values(), "darwin")
+        self.assertEqual(f_abs, [])
+        self.assertEqual(
+            sorted(x["id"] for x in u_abs),
+            ["darwin_alf_disabled", "darwin_autologin_enabled", "darwin_guest_enabled"],
+        )
+
+    def test_darwin_ast_config_findings_catch_nested_and_custom_prefs(self):
+        p = self.tmp / "darwin-configuration.nix"
+        p.write_text("""
+{ lib, ... }:
+{
+  # system.defaults.loginwindow.GuestEnabled = true;
+  system.defaults = {
+    loginwindow = {
+      GuestEnabled = lib.mkForce true;
+    };
+    CustomSystemPreferences."com.apple.loginwindow".autoLoginUser = "alice";
+    alf.globalstate = 0;
+  };
+}
+""")
+        found = security.config_findings([p], [], platform="darwin")
+        self.assertEqual(
+            sorted(ids(found)),
+            ["darwin_alf_disabled", "darwin_autologin_enabled", "darwin_guest_enabled"],
+        )
+
+    def test_darwin_runtime_security_findings_and_report_integration(self):
+        f, u = security.darwin_runtime_findings({
+            "filevault_enabled": False,
+            "sip_enabled": False,
+            "firewall_enabled": None,
+            "raw": {"fdesetup": "FileVault is Off.", "csrutil": "System Integrity Protection status: disabled.", "socketfilterfw": ""},
+        })
+        self.assertEqual(sorted(ids(f)), ["darwin_filevault_disabled", "darwin_sip_disabled"])
+        self.assertEqual([x["id"] for x in u], ["darwin_firewall_off_runtime"])
+
+        (self.tmp / "flake.nix").write_text('{ outputs = _: { }; }\n')
+        cfg = nix.Config("darwin", self.tmp, "macbook", None, None, False, [], [], "macbook", "alice", self.tmp)
+        rt_payload = {
+            "filevault_enabled": True,
+            "sip_enabled": True,
+            "firewall_enabled": False,
+            "raw": {"socketfilterfw": "Firewall is disabled. (State = 0)"},
+        }
+        with mock.patch.object(sys, "platform", "darwin"), \
+             mock.patch.object(security.darwin, "darwin_runtime_security", return_value=rt_payload) as m_rt, \
+             mock.patch.object(security, "probe", return_value=(probe_values(darwin_guest_enabled=False, darwin_autologin_enabled=False, darwin_alf_disabled=False), "")):
+            rep = security.report(cfg, None, do_probe=True)
+        m_rt.assert_called_once()
+        self.assertIn("darwin_firewall_off_runtime", ids(rep["findings"]))
+
+    def test_darwin_exposure_uses_lsof_and_falls_back_gracefully(self):
+        cfg = nix.Config("darwin", self.tmp, "macbook", None, None, False, [], [], "macbook", "alice", self.tmp)
+        run = store.Run("security", "test-darwin-expo", self.tmp)
+        lsof_listeners = "p4242\nPTCP\nn*:8080\np100\nPTCP\nn127.0.0.1:9000\n"
+        lsof_files = "p4242\nn/nix/store/%s-php-8.5.12/bin/php\n" % ("a" * 32)
+
+        def fake_step(name, argv, **kwargs):
+            if name == "cve-listeners-darwin":
+                return store.Step(name, argv, 0, lsof_listeners, "", 0.0)
+            if name == "cve-mapped-darwin":
+                return store.Step(name, argv, 0, lsof_files, "", 0.0)
+            return store.Step(name, argv, 1, "", "unexpected", 0.0)
+
+        with mock.patch.object(run, "step", side_effect=fake_step):
+            expo_off, err_off = security.exposure(cfg, run, {"darwin_alf_disabled": True})
+            expo_on, err_on = security.exposure(cfg, run, {"darwin_alf_disabled": False})
+        self.assertEqual(err_off, "")
+        self.assertEqual(expo_off, {"php": {"level": "reachable", "sockets": ["tcp 0.0.0.0:8080"]}})
+        self.assertEqual(err_on, "")
+        self.assertEqual(expo_on, {"php": {"level": "listening", "sockets": ["tcp 0.0.0.0:8080"]}})
+
+        # Graceful fallback when lsof is unavailable
+        with mock.patch.object(run, "step", return_value=store.Step("x", ["lsof"], 127, "", "not found", 0.0)):
+            expo_fail, err_fail = security.exposure(cfg, run, {})
+        self.assertEqual(expo_fail, {})
+        self.assertIn("lsof failed", err_fail)
+
+
+class FleetSecurityReportTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="ihc-security-fleet-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        for name, value in (("STATE_DIR", self.tmp / "state"), ("RUNS_DIR", self.tmp / "state/runs"),
+                            ("PENDING_DIR", self.tmp / "state/pending"), ("HISTORY", self.tmp / "state/history.jsonl")):
+            p = mock.patch.object(store, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _fleet_cfg(self, targets):
+        class FleetCfg(nix.Config):
+            def __init__(self, *a, _targets, **k):
+                super().__init__(*a, **k)
+                self.targets = _targets
+                self.fleet_mode = True
+
+            def resolved_targets(self, target_filter="all"):
+                return list(self.targets)
+
+        return FleetCfg(
+            "nixos", self.tmp, "desktop", None, None, False, [], [], "desktop", "alice", self.tmp,
+            _targets=targets,
+        )
+
+    def test_multi_target_fleet_report_probes_each_host_and_disambiguates_keys(self):
+        from ihc import fleet
+        (self.tmp / "flake.nix").write_text("{ outputs = _: { }; }\n")
+        t_nix = fleet.Target("desktop", "nixos", self.tmp, system="x86_64-linux", local=True, capability="activate")
+        t_dar = fleet.Target("macbook", "darwin", self.tmp, system="aarch64-darwin", local=False, capability="eval")
+        cfg = self._fleet_cfg([t_nix, t_dar])
+
+        def fake_probe(c, attr=None):
+            if attr and "nixosConfigurations.desktop" in attr:
+                return probe_values(firewall_enable=False), ""
+            if attr and "darwinConfigurations.macbook" in attr:
+                return probe_values(darwin_guest_enabled=False, darwin_autologin_enabled=False, darwin_alf_disabled=True), ""
+            return None, "unexpected attr"
+
+        with mock.patch.object(security, "probe", side_effect=fake_probe):
+            rep = security.report(cfg, None, do_probe=True)
+
+        self.assertTrue(rep["eval"]["ok"])
+        self.assertIn("per_target", rep)
+        self.assertEqual(sorted(rep["per_target"]), ["darwin:macbook", "nixos:desktop"])
+        self.assertEqual(ids(rep["per_target"]["nixos:desktop"]["findings"]), ["firewall_disabled"])
+        self.assertEqual(ids(rep["per_target"]["darwin:macbook"]["findings"]), ["darwin_alf_disabled"])
+        self.assertEqual(sorted(ids(rep["findings"])), ["darwin_alf_disabled", "firewall_disabled"])
+
+        # Eval-only findings (file=None) get target-disambiguated keys in fleet mode
+        by_id = {f["id"]: f for f in rep["findings"]}
+        self.assertEqual(security.finding_key(by_id["firewall_disabled"]), "firewall_disabled:nixos:desktop:")
+        self.assertEqual(security.finding_key(by_id["darwin_alf_disabled"]), "darwin_alf_disabled:darwin:macbook:")
+        # Backwards-compatible single-host finding_key (no target key)
+        legacy = security._finding("firewall_disabled", "eval", None, None, "d")
+        self.assertEqual(security.finding_key(legacy), "firewall_disabled::")
+
+        # MAINTENANCE.md exceptions suppress across merged findings and per_target
+        (self.tmp / "MAINTENANCE.md").write_text("## Security exceptions\n\n- darwin_alf_disabled: lab network\n")
+        with mock.patch.object(security, "probe", side_effect=fake_probe):
+            rep_exc = security.report(cfg, None, do_probe=True)
+        self.assertEqual(ids(rep_exc["findings"]), ["firewall_disabled"])
+        self.assertEqual(rep_exc["per_target"]["darwin:macbook"]["findings"], [])
+        self.assertEqual(rep_exc["counts"]["accepted"], 1)
+        (self.tmp / "MAINTENANCE.md").unlink()
+
+        # Partial failure across fleet targets must not report overall eval ok=True
+        def partial_fail(c, attr=None):
+            if attr and "nixosConfigurations.desktop" in attr:
+                return probe_values(), ""
+            return None, "error: darwin eval failed"
+
+        with mock.patch.object(security, "probe", side_effect=partial_fail):
+            rep2 = security.report(cfg, None, do_probe=True)
+        self.assertFalse(rep2["eval"]["ok"])
+        self.assertIn("darwin eval failed", rep2["eval"]["error"])
+        self.assertTrue(rep2["per_target"]["nixos:desktop"]["eval"]["ok"])
+        self.assertFalse(rep2["per_target"]["darwin:macbook"]["eval"]["ok"])
+        self.assertTrue(any(u.get("target") == "darwin:macbook" for u in rep2["unknown"]))
+
+    def test_mixed_nixos_darwin_repo_scopes_static_config_findings_to_active_platforms(self):
+        from ihc import fleet
+        (self.tmp / "flake.nix").write_text(
+            "{ outputs = _: { a = import ./configuration.nix; b = import ./darwin-configuration.nix; }; }\n"
+        )
+        (self.tmp / "configuration.nix").write_text(
+            "{ ... }: { networking.firewall.enable = false; nix.settings.require-sigs = false; }\n"
+        )
+        (self.tmp / "darwin-configuration.nix").write_text(
+            "{ ... }: { networking.applicationFirewall.enable = false; system.defaults.loginwindow.GuestEnabled = true; }\n"
+        )
+
+        # Single-host NixOS mode must NOT report darwin-only findings
+        cfg_nix = nix.Config("nixos", self.tmp, "desktop", None, None, False, [], [], "desktop", "alice", self.tmp)
+        rep_nix = security.report(cfg_nix, None, do_probe=False)
+        nix_ids = set(ids(rep_nix["findings"]))
+        self.assertIn("firewall_disabled", nix_ids)
+        self.assertIn("nix_require_sigs_disabled", nix_ids)
+        self.assertNotIn("darwin_alf_disabled", nix_ids)
+        self.assertNotIn("darwin_guest_enabled", nix_ids)
+
+        # Single-host Darwin mode must NOT report nixos-only findings
+        cfg_dar = nix.Config("darwin", self.tmp, "macbook", None, None, False, [], [], "macbook", "alice", self.tmp)
+        rep_dar = security.report(cfg_dar, None, do_probe=False)
+        dar_ids = set(ids(rep_dar["findings"]))
+        self.assertIn("darwin_alf_disabled", dar_ids)
+        self.assertIn("darwin_guest_enabled", dar_ids)
+        self.assertIn("nix_require_sigs_disabled", dar_ids)
+        self.assertNotIn("firewall_disabled", dar_ids)
+
+        # Fleet mode with BOTH nixos + darwin targets reports BOTH platform check families
+        t_nix = fleet.Target("desktop", "nixos", self.tmp, system="x86_64-linux", local=True, capability="activate")
+        t_dar = fleet.Target("macbook", "darwin", self.tmp, system="aarch64-darwin", local=False, capability="eval")
+        rep_both = security.report(self._fleet_cfg([t_nix, t_dar]), None, do_probe=False)
+        both_ids = set(ids(rep_both["findings"]))
+        self.assertTrue({"firewall_disabled", "darwin_alf_disabled", "darwin_guest_enabled", "nix_require_sigs_disabled"} <= both_ids)
+
+        # Fleet mode with ONLY NixOS targets excludes darwin-only checks
+        t_nix2 = fleet.Target("server", "nixos", self.tmp, system="aarch64-linux", local=False, capability="eval")
+        rep_nix_fleet = security.report(self._fleet_cfg([t_nix, t_nix2]), None, do_probe=False)
+        nix_fleet_ids = set(ids(rep_nix_fleet["findings"]))
+        self.assertIn("firewall_disabled", nix_fleet_ids)
+        self.assertNotIn("darwin_alf_disabled", nix_fleet_ids)
+        self.assertNotIn("darwin_guest_enabled", nix_fleet_ids)

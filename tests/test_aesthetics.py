@@ -183,3 +183,150 @@ class CurrentNameTests(unittest.TestCase):
             decoy = Path(d) / "a.nix"; decoy.write_text('x = "profileName = \\"(?<name>[^,]+)\\"";\n')
             real = Path(d) / "b.nix"; real.write_text('profileName = "sunset";\n')
             self.assertEqual(aesthetics.current_name([decoy, real]), "sunset")
+
+    def test_ignores_commented_profile_name_and_unwraps_mkdefault(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "theme.nix"
+            f.write_text(
+                '{ lib, ... }: {\n'
+                '  # profileName = "commented";\n'
+                '  /* profileName = "block-comment"; */\n'
+                '  profileName = lib.mkDefault "nord";\n'
+                '}\n'
+            )
+            self.assertEqual(aesthetics.current_name([f]), "nord")
+
+
+class AstAestheticsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="ihc-aes-ast-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_comments_ignored_for_hex_frameworks_and_profiles(self):
+        f = self.tmp / "home.nix"
+        f.write_text(
+            '{ lib, ... }: {\n'
+            '  # stylix.enable = true;\n'
+            '  /* catppuccin.enable = true; */\n'
+            '  programs.kitty = {\n'
+            '    enable = true;\n'
+            '    # settings.background = "#ff00ff";\n'
+            '    /* settings.foreground = "#112233"; */\n'
+            '  };\n'
+            '  profiles = {\n'
+            '    # ghost = { name = "Ghost"; image = "ghost.png"; };\n'
+            '    /* phantom = { name = "Phantom"; image = "phantom.png"; }; */\n'
+            '    real = { name = "Real"; image = "real.png"; };\n'
+            '  };\n'
+            '}\n'
+        )
+        (self.tmp / "real.png").write_bytes(b"png")
+        fw = aesthetics.frameworks([f])
+        self.assertEqual(fw["stylix"], [])
+        self.assertEqual(fw["catppuccin"], [])
+        self.assertEqual(len(fw["profile_registry"]), 1)
+
+        profs = aesthetics.profiles([f], [self.tmp])
+        self.assertEqual([p["name"] for p in profs], ["real"])
+        self.assertEqual(aesthetics.static_status(aesthetics.SURFACES["kitty"], [f]), "unknown")
+
+    def test_static_status_distinguishes_hardcoded_themed_and_avoids_cross_surface_bleed(self):
+        f = self.tmp / "surfaces.nix"
+        f.write_text(
+            '{ config, lib, ... }:\n'
+            'let\n'
+            '  accent = config.lib.stylix.colors.base0D;\n'
+            'in {\n'
+            '  stylix = {\n'
+            '    targets = {\n'
+            '      alacritty = { enable = lib.mkDefault true; };\n'
+            '    };\n'
+            '  };\n'
+            '  programs = {\n'
+            '    kitty = {\n'
+            '      enable = true;\n'
+            '      settings.background = "#ff00ff";\n'
+            '    };\n'
+            '    foot = {\n'
+            '      enable = true;\n'
+            '    };\n'
+            '    waybar = {\n'
+            '      enable = true;\n'
+            '      style = "color: ${accent};";\n'
+            '    };\n'
+            '  };\n'
+            '}\n'
+        )
+        self.assertEqual(aesthetics.static_status(aesthetics.SURFACES["alacritty"], [f]), "themed")
+        self.assertEqual(aesthetics.static_status(aesthetics.SURFACES["kitty"], [f]), "hardcoded")
+        self.assertEqual(aesthetics.static_status(aesthetics.SURFACES["foot"], [f]), "unknown")
+        self.assertEqual(aesthetics.static_status(aesthetics.SURFACES["waybar"], [f]), "themed")
+
+        # AttrSet binding key referencing theme scheme inside surface subtree
+        g = self.tmp / "attrset_theme.nix"
+        g.write_text('{ ... }: { programs.rofi = { enable = true; theme = { colorScheme = "gruvbox"; }; }; }\n')
+        self.assertEqual(aesthetics.static_status(aesthetics.SURFACES["rofi"], [g]), "themed")
+
+    def test_enabled_handles_nested_mkif_mkdefault_dotted_and_explicit_disable(self):
+        f = self.tmp / "enabled.nix"
+        f.write_text(
+            '{ lib, ... }: {\n'
+            '  # programs.ghostty.enable = true;\n'
+            '  programs = {\n'
+            '    kitty = { enable = lib.mkDefault true; };\n'
+            '    foot = { enable = false; settings.font = "mono"; };\n'
+            '  };\n'
+            '  niri.settings.layout.gaps = 8;\n'
+            '  config = lib.mkIf true {\n'
+            '    wayland.windowManager.hyprland.enable = true;\n'
+            '  };\n'
+            '}\n'
+        )
+        self.assertTrue(aesthetics._enabled(aesthetics.SURFACES["kitty"], [f], set()))
+        self.assertFalse(aesthetics._enabled(aesthetics.SURFACES["foot"], [f], set()))
+        self.assertFalse(aesthetics._enabled(aesthetics.SURFACES["ghostty"], [f], set()))
+        self.assertTrue(aesthetics._enabled(aesthetics.SURFACES["niri"], [f], set()))
+        self.assertTrue(aesthetics._enabled(aesthetics.SURFACES["hyprland"], [f], set()))
+
+    def test_palette_ast_fallback_nested_dotted_and_optional_eval_probe(self):
+        from unittest import mock
+
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        (repo / "theme.nix").write_text(
+            '{ lib, ... }: {\n'
+            '  # base16Scheme = { base00 = "deadbe"; };\n'
+            '  stylix.base16Scheme = lib.mkDefault {\n'
+            '    base00 = "1e1e2e";\n'
+            '    base05 = "#CDD6F4";\n'
+            '  };\n'
+            '}\n'
+        )
+        fake_home = self.tmp / "empty-home"
+        fake_home.mkdir()
+        cfg = make_config(repo)
+        with mock.patch("pathlib.Path.home", return_value=fake_home), \
+             mock.patch("ihc.aesthetics.nix_graph.eval_aesthetics_probe") as probe_mock:
+            pal_ast = aesthetics.palette(cfg, generation=None, use_eval=False)
+            probe_mock.assert_not_called()
+        self.assertEqual(pal_ast, {"base00": "#1e1e2e", "base05": "#cdd6f4"})
+
+        # Dotted palette fallback
+        (repo / "theme.nix").write_text(
+            '{ ... }: {\n'
+            '  colorScheme.palette.base00 = "282828";\n'
+            '  colorScheme.palette.base01 = "#3c3836";\n'
+            '}\n'
+        )
+        with mock.patch("pathlib.Path.home", return_value=fake_home):
+            pal_dotted = aesthetics.palette(cfg, generation=None, use_eval=False)
+        self.assertEqual(pal_dotted, {"base00": "#282828", "base01": "#3c3836"})
+
+        # Optional eval probe takes precedence over AST fallback when use_eval=True
+        fake_probe = {"palette": {"base00": "001122", "base05": "#AABBCC"}, "stylix_targets": {}, "enabled_surfaces": {}}
+        with mock.patch("pathlib.Path.home", return_value=fake_home), \
+             mock.patch("ihc.aesthetics.nix_graph.eval_aesthetics_probe", return_value=fake_probe) as probe_mock:
+            pal_eval = aesthetics.palette(cfg, generation=None, use_eval=True)
+            probe_mock.assert_called_once()
+        self.assertEqual(pal_eval, {"base00": "#001122", "base05": "#aabbcc"})
+

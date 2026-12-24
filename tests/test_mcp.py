@@ -110,13 +110,8 @@ class ServeTests(unittest.TestCase):
         self.assertEqual(responses[1]["id"], 2)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class FixWithoutTargetTests(unittest.TestCase):
     def test_fix_defaults_target_to_all(self):
-        from ihc import mcp
         seen = {}
         mcp.DISPATCH = lambda argv: seen.setdefault("argv", argv) and (0, "ok") or (0, "ok")
         try:
@@ -129,9 +124,66 @@ class FixWithoutTargetTests(unittest.TestCase):
 
 class AskArgvTests(unittest.TestCase):
     def test_ask_maps_to_cli_argv(self):
-        from ihc import mcp
         self.assertEqual(mcp._argv_for("ask", {"question": "the bar clock is stale"}), ["ask", "the bar clock is stale"])
 
     def test_security_maps_to_cli_argv(self):
-        from ihc import mcp
         self.assertEqual(mcp._argv_for("security", {}), ["security"])
+
+
+class FleetAndPRToolTests(unittest.TestCase):
+    def test_schemas_declare_fleet_and_pr_options(self):
+        by_name = {t["name"]: t["inputSchema"]["properties"] for t in mcp.TOOLS}
+        for name in ("status", "facts", "check", "bump", "fix", "ask", "aesthetics", "security"):
+            self.assertIn("fleet", by_name[name], name)
+            self.assertIn("hosts", by_name[name], name)
+        for name in ("bump", "fix", "ask", "aesthetics", "security"):
+            self.assertIn("pr", by_name[name], name)
+            self.assertIn("pr_draft", by_name[name], name)
+            self.assertIn("no_push", by_name[name], name)
+            self.assertFalse(by_name[name]["pr"]["default"], name)
+
+    def test_fleet_and_eval_only_dispatch_argv(self):
+        self.assertEqual(
+            mcp._argv_for("check", {"target": "all", "fleet": True, "eval_only": True}),
+            ["check", "--target", "all", "--eval-only", "--fleet"],
+        )
+        self.assertEqual(
+            mcp._argv_for("facts", {"static": True, "hosts": ["desktop", "darwin:macbook"]}),
+            ["facts", "--static", "--hosts", "desktop,darwin:macbook"],
+        )
+
+    def test_pr_flags_strictly_opt_in_and_forwarded_when_enabled(self):
+        # Without pr=True, pr_draft / no_push must NOT emit --pr.
+        self.assertEqual(
+            mcp._argv_for("bump", {"pr_draft": True, "no_push": True}),
+            ["bump", "--max-attempts", "3"],
+        )
+        # With pr=True, emit PR flags cleanly before positional inputs.
+        self.assertEqual(
+            mcp._argv_for("bump", {
+                "inputs": ["nixpkgs"],
+                "fleet": True,
+                "pr": True,
+                "pr_draft": True,
+                "no_push": True,
+                "pr_base": "main",
+                "pr_branch": "ihc/nightly",
+            }),
+            [
+                "bump", "--max-attempts", "3", "--fleet",
+                "--pr", "--pr-draft", "--no-push", "--pr-base", "main", "--pr-branch", "ihc/nightly",
+                "nixpkgs",
+            ],
+        )
+        self.assertEqual(
+            mcp._argv_for("security", {"fix": True, "pr": True, "no_push": True}),
+            ["security", "--fix", "--pr", "--no-push"],
+        )
+        self.assertEqual(
+            mcp._argv_for("aesthetics", {"fix": True, "hosts": ["hm:alice@desktop"], "pr": True}),
+            ["aesthetics", "--fix", "--hosts", "hm:alice@desktop", "--pr"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

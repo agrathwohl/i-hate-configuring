@@ -1,4 +1,4 @@
-"""Orchestration: adopt trees into git, bump per input, fix with an agent, prove, switch, report."""
+"""Orchestration: adopt trees into git, bump per input, fix with an agent, prove, switch, PR, report."""
 
 from __future__ import annotations
 
@@ -10,8 +10,9 @@ import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
-from . import agent, docs, facts as facts_mod, nix, prove, security
+from . import aesthetics, agent, docs, facts as facts_mod, nix, nix_graph, pr, prove, security
 from .notify import notify
 from . import store
 from .store import Run, history_append, history_read, last_run_id, pending_add, pending_list, RUNS_DIR
@@ -62,7 +63,7 @@ def adopt(cfg: nix.Config, run: Run, fx: dict) -> list[str]:
             inline = [s for s in fx.get("secrets", []) if s["kind"] != "secret-looking-filename" and str(s["file"]).startswith(str(repo))]
             if inline:
                 where = ", ".join("%s:%s" % (Path(s["file"]).relative_to(repo), s["line"]) for s in inline[:6])
-                notes.append("%s: inline secrets are now in local git history too (%s); move them to an env/sops file before adding any remote — ihc never adds remotes or pushes" % (repo, where))
+                notes.append("%s: inline secrets are now in local git history too (%s); move them to an env/sops file before adding any remote — ihc never adds remotes or pushes unless --pr is explicitly enabled" % (repo, where))
                 notify("Secrets inside the config tree", "Now also in local git history: %s. Move them before adding a remote." % where, "normal")
         else:
             notes.append("%s: already a git repo" % repo)
@@ -110,12 +111,101 @@ def commit_drift(cfg: nix.Config, run: Run, msg: str) -> list[str]:
     return committed
 
 
+# ---- AST / eval-graph policy verification helpers ------------------------------
+
+
+def _capture_eval_snapshot(cfg: nix.Config, invariants: list[str]) -> nix_graph.OptionSnapshot | None:
+    """Best-effort batched Nix eval snapshot of protected + invariant options for before/after checks."""
+    if os.environ.get("IHC_EVAL_POLICY", "1") == "0":
+        return None
+    if cfg.platform not in ("nixos", "darwin") or not cfg.host_attr:
+        return None
+    if not (cfg.flake_dir / "flake.nix").is_file() or not is_git(cfg.flake_dir):
+        return None
+    target_attr = (
+        "%s#darwinConfigurations.%s" % (cfg.flake_dir, nix.nix_ast.quote_attr(cfg.host_attr))
+        if cfg.platform == "darwin"
+        else "%s#nixosConfigurations.%s" % (cfg.flake_dir, nix.nix_ast.quote_attr(cfg.host_attr))
+    )
+    opts = list(dict.fromkeys(list(agent.PROTECTED_EVAL_OPTIONS) + list(invariants) + ["services.openssh.enable"]))
+    try:
+        snap = nix_graph.eval_options(
+            cfg.flake_dir,
+            target_attr,
+            opts,
+            nix_args=cfg.nix_args(),
+            env=cfg.env(),
+            timeout=120,
+        )
+        return snap if snap.ok else None
+    except Exception:
+        return None
+
+
+def _baseline_ast_report(cfg: nix.Config, fx: dict | None = None) -> dict[str, Any]:
+    invariants = docs.invariant_options(cfg.docs_dir)
+    files_meta = (fx or {}).get("config", {}).get("files", {})
+    n_files = int(files_meta.get("system", 0)) + int(files_meta.get("hm", 0))
+    return nix_graph.build_ast_verification_report(
+        files_checked=n_files,
+        ast_violations=(),
+        eval_invariants_checked=invariants,
+        eval_violations=(),
+        eval_source="ast-fallback",
+        unused_inputs=(fx or {}).get("unused_inputs") or (),
+    )
+
+
+def _check_policy(
+    cfg: nix.Config,
+    diff: str,
+    invariants: list[str],
+    *,
+    before_eval: nix_graph.OptionSnapshot | None = None,
+    after_eval: nix_graph.OptionSnapshot | None = None,
+    fx: dict | None = None,
+    run: Run | None = None,
+) -> tuple[list[str], dict[str, Any]]:
+    """Run full-file AST diff + optional eval-graph invariant verification + hunk diff policy."""
+    repo_viols, ast_report = agent.policy_violations_for_repos(
+        cfg,
+        invariants,
+        before_eval=before_eval,
+        after_eval=after_eval,
+    )
+    diff_viols = agent.policy_violations(diff, invariants) if diff.strip() else []
+    violations = sorted(set(repo_viols) | set(diff_viols))
+    ast_report = dict(ast_report)
+    ast_report["ast_violations"] = sorted(set(ast_report.get("ast_violations") or ()) | set(diff_viols))
+    ast_report["unused_inputs"] = list((fx or {}).get("unused_inputs") or ast_report.get("unused_inputs") or ())
+    ast_report["ok"] = not violations
+    if run is not None:
+        run.verdict["ast_verification"] = ast_report
+    return violations, ast_report
+
+
 # ---- fix loop -------------------------------------------------------------------
 
-def fix_loop(cfg: nix.Config, run: Run, fx: dict, verdict: prove.Verdict, max_attempts: int, task: str | None = None, target: str = "all", eval_only: bool = False, allow_heavy: bool = True) -> prove.Verdict:
+
+def _fix_loop_core(
+    cfg: nix.Config,
+    run: Run,
+    fx: dict,
+    verdict: prove.Verdict,
+    max_attempts: int,
+    task: str | None = None,
+    target: str = "all",
+    eval_only: bool = False,
+    allow_heavy: bool = True,
+) -> tuple[prove.Verdict, dict[str, Any] | None]:
     summary = facts_mod.summary_lines(fx)
     if eval_only:
         summary = summary + ["DISK IS NEARLY FULL: verify with `nix eval --raw <attr>.drvPath` only; do NOT run nix build or home-manager build"]
+    invariants = docs.invariant_options(cfg.docs_dir)
+    # Capture before-edit eval snapshot when doing a task on an already-evaluating tree.
+    before_eval = _capture_eval_snapshot(cfg, invariants) if task else None
+    last_ast_report: dict[str, Any] | None = None
+
     for attempt in range(1, max_attempts + 1):
         if run.expired():
             run.note("run deadline reached; no more fix attempts")
@@ -129,7 +219,17 @@ def fix_loop(cfg: nix.Config, run: Run, fx: dict, verdict: prove.Verdict, max_at
             run.note("no agent available or every agent failed: %s" % last)
             break
         diff = agent.diff_text(cfg)
-        violations = agent.policy_violations(diff, docs.invariant_options(cfg.docs_dir))
+        after_eval = _capture_eval_snapshot(cfg, invariants) if before_eval is not None else None
+        violations, ast_report = _check_policy(
+            cfg,
+            diff,
+            invariants,
+            before_eval=before_eval,
+            after_eval=after_eval,
+            fx=fx,
+            run=run,
+        )
+        last_ast_report = ast_report
         if violations:
             (run.dir / ("rejected-%d.diff" % attempt)).write_text(diff)
             agent.revert(cfg, run)
@@ -148,15 +248,71 @@ def fix_loop(cfg: nix.Config, run: Run, fx: dict, verdict: prove.Verdict, max_at
             agent.revert(cfg, run)
             what = ", ".join("%s (%d min)" % (n, secs // 60) for n, secs in heavy)
             run.note("fix by %s needs local builds of %s; reverted" % (name, what))
-            return prove.Verdict(ok=False, failed_step="heavy", failed_target=what)
+            return prove.Verdict(ok=False, failed_step="heavy", failed_target=what), last_ast_report
         verdict = prove.check(cfg, run, fx, target, eval_only)
         if verdict.ok:
             run.note("fixed by %s on attempt %d: %s" % (name, attempt, last[:200]))
-            return verdict
-    return verdict
+            return verdict, last_ast_report
+    return verdict, last_ast_report
+
+
+def fix_loop(
+    cfg: nix.Config,
+    run: Run,
+    fx: dict,
+    verdict: prove.Verdict,
+    max_attempts: int,
+    task: str | None = None,
+    target: str = "all",
+    eval_only: bool = False,
+    allow_heavy: bool = True,
+    *,
+    pr_cfg: pr.PRConfig | None = None,
+) -> prove.Verdict:
+    if pr_cfg and pr_cfg.enabled:
+        with pr.PRWorkspace(cfg, run, pr_cfg) as ws:
+            wt_cfg = ws.cfg
+            wt_fx = facts_mod.mine(wt_cfg)
+            cur_verdict = verdict
+            if not task and cur_verdict.failed_step == "initial-check":
+                cur_verdict = prove.check(wt_cfg, run, wt_fx, target, eval_only)
+                if cur_verdict.ok:
+                    pr_res = pr.publish_pr(
+                        ws.worktree_dir,
+                        run,
+                        ws.pr_cfg,
+                        verdict=cur_verdict,
+                        ast_report=_baseline_ast_report(wt_cfg, wt_fx),
+                        summary=cur_verdict.summary(),
+                        base_ref=ws.start_ref,
+                        expected_remote_oid=ws.expected_remote_oid,
+                    )
+                    run.verdict["pr"] = pr_res.as_dict()
+                    return cur_verdict
+            res_verdict, ast_report = _fix_loop_core(
+                wt_cfg, run, wt_fx, cur_verdict, max_attempts, task, target, eval_only, allow_heavy
+            )
+            if res_verdict.ok and agent.changed_files(wt_cfg):
+                commit_drift(wt_cfg, run, "fix: %s (agent)" % (task or res_verdict.failed_step or "build")[:60])
+            pr_res = pr.publish_pr(
+                ws.worktree_dir,
+                run,
+                ws.pr_cfg,
+                verdict=res_verdict,
+                ast_report=ast_report or _baseline_ast_report(wt_cfg, wt_fx),
+                summary=res_verdict.summary(),
+                base_ref=ws.start_ref,
+                expected_remote_oid=ws.expected_remote_oid,
+            )
+            run.verdict["pr"] = pr_res.as_dict()
+            return res_verdict
+
+    res_verdict, _ = _fix_loop_core(cfg, run, fx, verdict, max_attempts, task, target, eval_only, allow_heavy)
+    return res_verdict
 
 
 # ---- bump -----------------------------------------------------------------------
+
 
 def _lock_revs(cfg: nix.Config) -> dict[str, str | None]:
     return {i.name: i.rev for i in nix.lock_inputs(cfg.flake_dir)}
@@ -184,10 +340,7 @@ HEAVY_DAYS = int(os.environ.get("IHC_HEAVY_DAYS", "7"))
 
 def heavy_builds(cfg: nix.Config, run: Run) -> list[tuple[str, int]]:
     """Local source builds the current tree forces whose known cost (build ledger) adds up to a heavy run."""
-    names: list[str] = []
-    for t in ("system", "hm"):
-        if cfg.system_attr if t == "system" else cfg.hm_attr_path:
-            names += prove.local_builds(cfg, run, t)
+    names = prove.fleet_local_builds(cfg, run)
     ledger = store.ledger_read()
     known = sorted(((n, ledger[n]["seconds"]) for n in dict.fromkeys(names) if n in ledger), key=lambda x: -x[1])
     return known if sum(s for _, s in known) >= HEAVY_SECONDS else []
@@ -214,10 +367,18 @@ def queue_heavy_split(cfg: nix.Config, input_name: str, heavy: list[tuple[str, i
     path.write_text(text)
 
 
-def bump(cfg: nix.Config, run: Run, fx: dict, only: list[str] | None, max_attempts: int, eval_only: bool = False, allow_heavy: bool = False) -> dict:
+def _bump_core(
+    cfg: nix.Config,
+    run: Run,
+    fx: dict,
+    only: list[str] | None,
+    max_attempts: int,
+    eval_only: bool = False,
+    allow_heavy: bool = False,
+) -> dict:
     inputs = nix.lock_inputs(cfg.flake_dir)
     names, skipped = bump_order(inputs, only)
-    result: dict = {"bumped": [], "blocked": {}, "skipped": skipped, "deferred": {}, "last_verdict": None}
+    result: dict[str, Any] = {"bumped": [], "blocked": {}, "skipped": skipped, "deferred": {}, "last_verdict": None}
     lock = cfg.flake_dir / "flake.lock"
     for name in names:
         if run.expired():
@@ -261,11 +422,49 @@ def bump(cfg: nix.Config, run: Run, fx: dict, only: list[str] | None, max_attemp
             result["last_verdict"] = verdict
             store.heavy_clear(name)
         else:
-            failed = next((s for s in reversed(run.steps) if not s.ok and s.name.startswith("build-")), None)
-            result["blocked"][name] = "%s: %s" % (verdict.failed_step, (failed.tail(8) if failed else "")[:600])
+            failed = next((s for s in reversed(run.steps) if not s.ok and s.name.startswith(("build-", "eval-", "dry-activate"))), None)
+            target_label = (" (%s)" % verdict.failed_target) if verdict.failed_target else ""
+            result["blocked"][name] = "%s%s: %s" % (verdict.failed_step, target_label, (failed.tail(8) if failed else "")[:600])
             agent.revert(cfg, run)  # drops the lock change and any half-done agent edits
             run.note("blocked %s, lock restored" % name)
     return result
+
+
+def bump(
+    cfg: nix.Config,
+    run: Run,
+    fx: dict,
+    only: list[str] | None,
+    max_attempts: int,
+    eval_only: bool = False,
+    allow_heavy: bool = False,
+    *,
+    pr_cfg: pr.PRConfig | None = None,
+) -> dict:
+    if pr_cfg and pr_cfg.enabled:
+        with pr.PRWorkspace(cfg, run, pr_cfg) as ws:
+            wt_cfg = ws.cfg
+            wt_fx = facts_mod.mine(wt_cfg)
+            result = _bump_core(wt_cfg, run, wt_fx, only, max_attempts, eval_only=eval_only, allow_heavy=allow_heavy)
+            verdict = result.get("last_verdict") or prove.Verdict(ok=not result["blocked"])
+            ast_report = run.verdict.get("ast_verification") or _baseline_ast_report(wt_cfg, wt_fx)
+            pr_res = pr.publish_pr(
+                ws.worktree_dir,
+                run,
+                ws.pr_cfg,
+                verdict=verdict,
+                bumped=result["bumped"],
+                blocked=result["blocked"],
+                deferred=result["deferred"],
+                ast_report=ast_report,
+                summary=verdict.summary(),
+                base_ref=ws.start_ref,
+                expected_remote_oid=ws.expected_remote_oid,
+            )
+            result["pr"] = pr_res.as_dict()
+            return result
+
+    return _bump_core(cfg, run, fx, only, max_attempts, eval_only=eval_only, allow_heavy=allow_heavy)
 
 
 # ---- improve (MAINTENANCE.md queue) ---------------------------------------------
@@ -289,14 +488,23 @@ def tick_queue_item(cfg: nix.Config, line: str) -> None:
     p.write_text(p.read_text().replace(line, line.replace("- [ ]", "- [x]", 1), 1))
 
 
-def improve(cfg: nix.Config, run: Run, fx: dict, max_attempts: int, max_risk: str = "low") -> str | None:
+def improve(cfg: nix.Config, run: Run, fx: dict, max_attempts: int, max_risk: str = "low", eval_only: bool = False) -> str | None:
     item = next_queue_item(cfg, max_risk)
     if not item:
         return None
     line, task = item
     run.note("improve: " + task)
     verdict = prove.Verdict(ok=False, failed_step="improve", failed_target="all")
-    verdict = fix_loop(cfg, run, fx, verdict, max_attempts, task="MAINTENANCE.md queue item: " + task + "\nAfter the change, both system and home-manager must still build.")
+    fleet_note = "all targeted fleet configurations" if getattr(cfg, "fleet_mode", False) else "both system and home-manager"
+    verdict = fix_loop(
+        cfg,
+        run,
+        fx,
+        verdict,
+        max_attempts,
+        task="MAINTENANCE.md queue item: " + task + "\nAfter the change, %s must still prove." % fleet_note,
+        eval_only=eval_only,
+    )
     if verdict.ok and agent.changed_files(cfg):
         tick_queue_item(cfg, line)
         commit_drift(cfg, run, "improve: " + task[:60])
@@ -306,6 +514,7 @@ def improve(cfg: nix.Config, run: Run, fx: dict, max_attempts: int, max_risk: st
 
 
 # ---- docs follow the system ------------------------------------------------------------
+
 
 def refresh_docs_if_changed(cfg: nix.Config, run: Run, fx: dict) -> str:
     """When the mined facts changed since the docs were last generated, the agent refreshes GOALS/MAINTENANCE
@@ -333,14 +542,17 @@ def refresh_docs_if_changed(cfg: nix.Config, run: Run, fx: dict) -> str:
 
 # ---- post-activation review ----------------------------------------------------------
 
+
 def review(cfg: nix.Config, run: Run, fx: dict, kind: str, since: str, since_epoch: float, activation_text: str, before: dict | None, reactivate: bool = False) -> dict:
     """Collect what changed, let the agent verify it for real (logs, unit status, program checks), fix config regressions,
     re-prove, and — only when the caller allows it — re-activate home-manager."""
     # clean baseline first: anything uncommitted now is the user's, not the agent's
     commit_drift(cfg, run, "chore(ihc): commit uncommitted changes before review")
     evidence = prove.switch_evidence(cfg, run, fx, kind, since, since_epoch, activation_text, before)
-    result = {"kind": kind, "evidence": str(evidence), "verdict": "UNREVIEWED", "detail": ""}
+    result: dict[str, Any] = {"kind": kind, "evidence": str(evidence), "verdict": "UNREVIEWED", "detail": ""}
     prompt = agent.review_prompt(cfg, facts_mod.summary_lines(fx), kind, evidence.read_text())
+    invariants = docs.invariant_options(cfg.docs_dir)
+    before_eval = _capture_eval_snapshot(cfg, invariants)
     name, completed, last = agent.run_agent(cfg, run, prompt)
     if not name:
         result["detail"] = "no agent available: " + last
@@ -350,7 +562,8 @@ def review(cfg: nix.Config, run: Run, fx: dict, kind: str, since: str, since_epo
     result["verdict"], result["detail"], result["agent"] = verdict, last[:400], name
     diff = agent.diff_text(cfg)
     if diff.strip():
-        violations = agent.policy_violations(diff, docs.invariant_options(cfg.docs_dir))
+        after_eval = _capture_eval_snapshot(cfg, invariants) if before_eval is not None else None
+        violations, _ = _check_policy(cfg, diff, invariants, before_eval=before_eval, after_eval=after_eval, fx=fx, run=run)
         if violations:
             (run.dir / "review-rejected.diff").write_text(diff)
             agent.revert(cfg, run)
@@ -388,11 +601,24 @@ def store_now() -> str:
 
 # ---- switch -----------------------------------------------------------------------
 
+
+def _local_target_activatable(verdict: prove.Verdict, *, is_system: bool) -> bool:
+    """In fleet mode, only activate targets that are local AND marked capability=='activate'."""
+    if not verdict.target_verdicts:
+        return True
+    for tv in verdict.target_verdicts.values():
+        t = tv.target
+        kind_match = t.is_system if is_system else t.is_hm
+        if kind_match and t.local and t.activatable:
+            return True
+    return False
+
+
 def activate(cfg: nix.Config, run: Run, fx: dict, verdict: prove.Verdict, policy: str, force_mode: str | None = None, do_review: bool = True) -> dict:
-    out = {"hm": None, "system": None, "mode": None, "rollback": False, "review": {}}
+    out: dict[str, Any] = {"hm": None, "system": None, "mode": None, "rollback": False, "review": {}}
     if policy == "never" or not verdict.ok:
         return out
-    if verdict.hm_path and policy in ("auto", "hm-only"):
+    if verdict.hm_path and policy in ("auto", "hm-only") and _local_target_activatable(verdict, is_system=False):
         cur = cfg.hm_profile.resolve() if cfg.hm_profile.exists() else None
         if cur == verdict.hm_path:
             out["hm"] = "unchanged"
@@ -404,7 +630,7 @@ def activate(cfg: nix.Config, run: Run, fx: dict, verdict: prove.Verdict, policy
             if ok and do_review:
                 text = run.steps[-1].out + run.steps[-1].err
                 out["review"]["hm"] = review(cfg, run, fx, "hm", since, since_epoch, text, before, reactivate=True)
-    if verdict.system_path and policy in ("auto", "system-only"):
+    if verdict.system_path and policy in ("auto", "system-only") and _local_target_activatable(verdict, is_system=True):
         cur = nix.current_system()
         if cur == verdict.system_path:
             out["system"] = "unchanged"
@@ -412,8 +638,21 @@ def activate(cfg: nix.Config, run: Run, fx: dict, verdict: prove.Verdict, policy
         mode = force_mode or verdict.mode or "switch"
         busy = prove.busy(fx)
         if mode == "switch" and busy:
-            mode = "boot"
-            verdict.mode_reasons.append("busy checks hit (%s) — activating at next boot instead" % ", ".join(busy))
+            if cfg.platform == "darwin":
+                mode = "defer"
+                verdict.mode_reasons.append("busy checks hit (%s) — deferring darwin activation" % ", ".join(busy))
+            else:
+                mode = "boot"
+                verdict.mode_reasons.append("busy checks hit (%s) — activating at next boot instead" % ", ".join(busy))
+        if cfg.platform == "darwin" and mode in ("defer", "boot"):
+            out["mode"] = "defer"
+            out["reasons"] = list(verdict.mode_reasons)
+            out["system"] = "deferred"
+            reason_text = "; ".join(out["reasons"]) or "guarded launchd service or busy check"
+            manual_cmd = "sudo nix-env -p %s --set %s && sudo %s/activate" % (cfg.system_profile, verdict.system_path, verdict.system_path)
+            run.note("darwin activation deferred: %s — profile untouched; activate manually when ready: %s" % (reason_text, manual_cmd))
+            notify("ACTIVATION DEFERRED — nix-darwin", "%s\nRun manually when ready: %s" % (reason_text, manual_cmd), "critical")
+            return out
         before = prove.health_snapshot(cfg, fx)
         since, since_epoch = store_now(), time.time() - 2
         ok = prove.switch_system(cfg, run, verdict.system_path, mode)
@@ -447,42 +686,126 @@ SECURITY_BACKOFF_DAYS = int(os.environ.get("IHC_SECURITY_BACKOFF_DAYS", "30"))
 
 
 def finding_key(f: dict) -> str:
-    return "%s:%s:%s" % (f.get("id"), f.get("file") or "", f.get("line") if f.get("line") is not None else "")
+    target = f.get("target") or ""
+    file_part = f.get("file") or target
+    return "%s:%s:%s" % (f.get("id"), file_part, f.get("line") if f.get("line") is not None else "")
 
 
-def security_fix(cfg: nix.Config, run: Run, fx: dict, max_attempts: int) -> dict:
-    """Fix the auto class of security findings under the proof harness, with three gates.
-
-    Accepted findings never arrive here (`security.report` moves them aside). A finding is not
-    fixed the run it first appears, and a fix that fails to prove is not retried for a month.
-    """
-    out: dict = {"attempted": False, "fixed": False, "reason": "", "held": []}
-    rep = security.report(cfg, fx)
-    auto = [f for f in rep.get("findings", []) if f.get("auto") is True]
+def _security_fix_core(
+    cfg: nix.Config,
+    run: Run,
+    fx: dict,
+    max_attempts: int,
+    *,
+    force: bool = False,
+    rep: dict | None = None,
+    eval_only: bool = False,
+) -> dict:
+    out: dict[str, Any] = {"attempted": False, "fixed": False, "reason": "", "held": [], "verdict": None}
+    report = rep if rep is not None else security.report(cfg, fx)
+    auto = [f for f in report.get("findings", []) if f.get("auto") is True]
     if not auto:
         return out
-    due = []
-    for f in auto:
-        ok, why = store.security_due(finding_key(f), SECURITY_GRACE_DAYS, SECURITY_BACKOFF_DAYS)
-        (due if ok else out["held"]).append(f if ok else "%s (%s:%s): %s" % (f["id"], f["file"], f["line"], why))
-    if out["held"]:
-        run.note("security auto-fix held: " + "; ".join(out["held"])[:400])
-    task = security.fix_task(dict(rep, findings=due)) if due else None
+    if force:
+        due = auto
+    else:
+        due = []
+        for f in auto:
+            ok, why = store.security_due(finding_key(f), SECURITY_GRACE_DAYS, SECURITY_BACKOFF_DAYS)
+            (due if ok else out["held"]).append(f if ok else "%s (%s:%s): %s" % (f["id"], f["file"], f["line"], why))
+        if out["held"]:
+            run.note("security auto-fix held: " + "; ".join(out["held"])[:400])
+    task = security.fix_task(dict(report, findings=due)) if due else None
     if not task:
         out["reason"] = "nothing due"
         return out
     out["attempted"] = True
     run.note("security auto-fix: %d finding(s) due" % len(due))
-    out["fixed"], out["reason"], _ = _prove_fix(cfg, run, fx, task, [finding_key(f) for f in due],
-                                                ", ".join(sorted({f["id"] for f in due})), max_attempts)
+    keys = [] if force else [finding_key(f) for f in due]
+    out["fixed"], out["reason"], verdict = _prove_fix(
+        cfg,
+        run,
+        fx,
+        task,
+        keys,
+        ", ".join(sorted({f["id"] for f in due})),
+        max_attempts,
+        eval_only=eval_only,
+    )
+    out["verdict"] = verdict
+    out["report"] = report
     run.note("security auto-fix: " + out["reason"])
     return out
 
 
-def _prove_fix(cfg: nix.Config, run: Run, fx: dict, task: str, keys: list[str], what: str, max_attempts: int, allow_heavy: bool = True) -> tuple[bool, str, prove.Verdict]:
+def security_fix(
+    cfg: nix.Config,
+    run: Run,
+    fx: dict,
+    max_attempts: int,
+    *,
+    force: bool = False,
+    rep: dict | None = None,
+    eval_only: bool = False,
+    pr_cfg: pr.PRConfig | None = None,
+) -> dict:
+    """Fix the auto class of security findings under the proof harness, with three gates.
+
+    Accepted findings never arrive here (`security.report` moves them aside). A finding is not
+    fixed the run it first appears, and a fix that fails to prove is not retried for a month
+    (unless `force=True` via explicit `ihc security --fix`).
+    """
+    if pr_cfg and pr_cfg.enabled:
+        with pr.PRWorkspace(cfg, run, pr_cfg) as ws:
+            wt_cfg = ws.cfg
+            wt_fx = facts_mod.mine(wt_cfg)
+            out = _security_fix_core(wt_cfg, run, wt_fx, max_attempts, force=force, rep=None, eval_only=eval_only)
+            verdict = out.get("verdict") or prove.Verdict(ok=not out["attempted"] or out["fixed"])
+            out["verdict"] = verdict
+            ast_report = run.verdict.get("ast_verification") or _baseline_ast_report(wt_cfg, wt_fx)
+            pr_res = pr.publish_pr(
+                ws.worktree_dir,
+                run,
+                ws.pr_cfg,
+                verdict=verdict,
+                ast_report=ast_report,
+                summary=verdict.summary(),
+                security_report=out.get("report") or rep,
+                base_ref=ws.start_ref,
+                expected_remote_oid=ws.expected_remote_oid,
+            )
+            out["pr"] = pr_res.as_dict()
+            return out
+
+    out = _security_fix_core(cfg, run, fx, max_attempts, force=force, rep=rep, eval_only=eval_only)
+    out.pop("report", None)
+    return out
+
+
+def _prove_fix(
+    cfg: nix.Config,
+    run: Run,
+    fx: dict,
+    task: str,
+    keys: list[str],
+    what: str,
+    max_attempts: int,
+    allow_heavy: bool = True,
+    *,
+    eval_only: bool = False,
+) -> tuple[bool, str, prove.Verdict]:
     """One gated security task through the agent and the proof; kept only if it proves."""
-    verdict = fix_loop(cfg, run, fx, prove.Verdict(ok=False, failed_step="security", failed_target="all"),
-                       max_attempts, task, "all", False, allow_heavy=allow_heavy)
+    verdict = fix_loop(
+        cfg,
+        run,
+        fx,
+        prove.Verdict(ok=False, failed_step="security", failed_target="all"),
+        max_attempts,
+        task,
+        "all",
+        eval_only,
+        allow_heavy=allow_heavy,
+    )
     if verdict.failed_step == "heavy":
         for k in keys:
             store.security_attempted(k, False)
@@ -500,11 +823,77 @@ def _prove_fix(cfg: nix.Config, run: Run, fx: dict, task: str, keys: list[str], 
     return False, "the agent changed nothing (it may have judged the finding deliberate, or the build not affected)", verdict
 
 
+def aesthetics_fix(
+    cfg: nix.Config,
+    run: Run,
+    fx: dict,
+    *,
+    generation: Path | None = None,
+    max_attempts: int = 3,
+    eval_only: bool = False,
+    pr_cfg: pr.PRConfig | None = None,
+) -> dict:
+    """Have the agent make drifting aesthetic surfaces derive from the palette, prove, commit, and optionally PR."""
+
+    def _do(work_cfg: nix.Config, work_fx: dict) -> tuple[dict, prove.Verdict, dict]:
+        gen = generation or (work_cfg.hm_profile.resolve() if work_cfg.hm_profile.exists() else None)
+        rep = aesthetics.report(work_cfg, work_fx, generation=gen)
+        task = aesthetics.fix_task(rep)
+        if not task:
+            v_ok = prove.Verdict(ok=True)
+            return {"attempted": False, "fixed": False, "reason": "nothing to fix", "verdict": v_ok}, v_ok, rep
+        target = "all" if getattr(work_cfg, "fleet_mode", False) else "hm"
+        v = fix_loop(
+            work_cfg,
+            run,
+            work_fx,
+            prove.Verdict(ok=False, failed_step="aesthetics", failed_target=target),
+            max_attempts,
+            task,
+            target,
+            eval_only,
+        )
+        changed = bool(agent.changed_files(work_cfg))
+        fixed = bool(v.ok and changed)
+        if fixed:
+            commit_drift(work_cfg, run, "fix(aesthetics): derive every surface from the palette (agent)")
+            reason = "fixed aesthetic drift"
+        elif changed:
+            agent.revert(work_cfg, run)
+            reason = "proof failed at %s; reverted" % (v.failed_step or "?")
+        else:
+            reason = "the agent changed nothing"
+        return {"attempted": True, "fixed": fixed, "reason": reason, "verdict": v}, v, rep
+
+    if pr_cfg and pr_cfg.enabled:
+        with pr.PRWorkspace(cfg, run, pr_cfg) as ws:
+            wt_cfg = ws.cfg
+            wt_fx = facts_mod.mine(wt_cfg, runtime=False)
+            out, v, rep = _do(wt_cfg, wt_fx)
+            ast_report = run.verdict.get("ast_verification") or _baseline_ast_report(wt_cfg, wt_fx)
+            pr_res = pr.publish_pr(
+                ws.worktree_dir,
+                run,
+                ws.pr_cfg,
+                verdict=v,
+                ast_report=ast_report,
+                summary=v.summary(),
+                aesthetics_report=rep,
+                base_ref=ws.start_ref,
+                expected_remote_oid=ws.expected_remote_oid,
+            )
+            out["pr"] = pr_res.as_dict()
+            return out
+
+    out, _, _ = _do(cfg, fx)
+    return out
+
+
 def cve_remediate(cfg: nix.Config, run: Run, fx: dict, cve: dict | None, max_attempts: int, allow_heavy: bool = False) -> dict:
     """Act on the packages the scan marked as exploited in the wild, only as far as `security.tier`
     allows, behind the same gates as security_fix. Each build is closed only by the agent's own verdict
     on it. A proven fix's verdict is returned for activation."""
-    out: dict = {"attempted": False, "fixed": False, "reason": "", "held": []}
+    out: dict[str, Any] = {"attempted": False, "fixed": False, "reason": "", "held": []}
     groups: dict[str, list[dict]] = {}
     for p in (cve or {}).get("packages") or []:
         if p.get("tier"):
@@ -625,11 +1014,18 @@ def stale_profile_links(limit: int = 12) -> list[dict]:
 
 
 def closure_sizes(run: Run, targets: list[str]) -> dict[str, int]:
-    """One `nix path-info -S` for every target: 30 separate calls take minutes."""
+    """One batched `nix path-info -S --json` (via nix_graph) for every target, with plain-text fallback."""
     if not targets:
         return {}
+    try:
+        infos = nix_graph.path_info(targets, closure_size=True)
+        parsed = {p: info.closure_size for p, info in infos.items() if isinstance(info.closure_size, int)}
+        if parsed:
+            return parsed
+    except Exception:
+        pass
     st = run.step("profile-sizes", ["nix", "path-info", "-S"] + targets)
-    sizes = {}
+    sizes: dict[str, int] = {}
     for line in (st.out or "").splitlines():
         parts = line.split()
         if len(parts) == 2 and parts[1].isdigit():
@@ -673,7 +1069,7 @@ def collect_garbage(cfg: nix.Config, run: Run, fx: dict) -> dict:
     Instead ages out user profiles, deletes only non-booted/non-current system generations older
     than IHC_GC_KEEP_DAYS by explicit ID, and collects unreachable store paths.
     """
-    out: dict = {"ran": False, "freed_gib": 0.0, "still_short": False, "pinned": []}
+    out: dict[str, Any] = {"ran": False, "freed_gib": 0.0, "still_short": False, "pinned": []}
     before = prove.store_short(fx)
     if before is None:
         return out
@@ -715,9 +1111,11 @@ def collect_garbage(cfg: nix.Config, run: Run, fx: dict) -> dict:
 
 # ---- ask: one-shot user-reported problem ---------------------------------------
 
-def ask(cfg: nix.Config, run: Run, fx: dict, question: str) -> dict:
-    """Diagnose and fix a problem the user described; FIXED / BLOCKED / UNSOLVED, always with the why."""
+
+def _ask_core(cfg: nix.Config, run: Run, fx: dict, question: str) -> tuple[dict, prove.Verdict | None, dict[str, Any] | None]:
     prompt = agent.ask_prompt(cfg, facts_mod.summary_lines(fx), question)
+    invariants = docs.invariant_options(cfg.docs_dir)
+    before_eval = _capture_eval_snapshot(cfg, invariants)
     name, completed, last = agent.run_agent(cfg, run, prompt)
     if not name:
         # A killed or failed agent can leave half-finished edits, and the nightly commits whatever is
@@ -726,39 +1124,80 @@ def ask(cfg: nix.Config, run: Run, fx: dict, question: str) -> dict:
             (run.dir / "unfinished.diff").write_text(agent.diff_text(cfg))
             agent.revert(cfg, run)
             last += "; its unfinished edits were reverted (kept in %s)" % (run.dir / "unfinished.diff")
-        return {"verdict": "UNSOLVED", "detail": "the agent did not finish: " + last}
+        return {"verdict": "UNSOLVED", "detail": "the agent did not finish: " + last}, None, None
     word = next((w for w in ("FIXED", "BLOCKED", "UNSOLVED") if last.startswith(w)), None)
     detail = last.split(" ", 1)[1].strip() if word and " " in last else last
     if not agent.changed_files(cfg):
         if word == "FIXED":
-            return {"verdict": "UNSOLVED", "detail": "the agent claimed a fix but changed nothing: " + detail}
-        return {"verdict": word or "UNSOLVED", "detail": detail}
+            return {"verdict": "UNSOLVED", "detail": "the agent claimed a fix but changed nothing: " + detail}, None, None
+        return {"verdict": word or "UNSOLVED", "detail": detail}, None, None
     diff = agent.diff_text(cfg)
-    violations = agent.policy_violations(diff, docs.invariant_options(cfg.docs_dir))
+    after_eval = _capture_eval_snapshot(cfg, invariants) if before_eval is not None else None
+    violations, ast_report = _check_policy(cfg, diff, invariants, before_eval=before_eval, after_eval=after_eval, fx=fx, run=run)
     if violations:
         (run.dir / "rejected-ask.diff").write_text(diff)
         agent.revert(cfg, run)
-        return {"verdict": "BLOCKED", "detail": "the change broke policy (%s); reverted. Agent said: %s" % ("; ".join(violations)[:200], detail)}
+        return {"verdict": "BLOCKED", "detail": "the change broke policy (%s); reverted. Agent said: %s" % ("; ".join(violations)[:200], detail)}, prove.Verdict(ok=False, failed_step="policy"), ast_report
     (run.dir / "ask.diff").write_text(diff)
     verdict = prove.check(cfg, run, fx)
     if not verdict.ok:
         verdict = fix_loop(cfg, run, fx, verdict, 2)
     if not verdict.ok:
         agent.revert(cfg, run)
-        return {"verdict": "BLOCKED", "detail": "found and changed, but the proof failed at %s; reverted. Agent said: %s" % (verdict.failed_step, detail)}
+        return {"verdict": "BLOCKED", "detail": "found and changed, but the proof failed at %s; reverted. Agent said: %s" % (verdict.failed_step, detail)}, verdict, ast_report
     commit_drift(cfg, run, "ask: " + question[:60])
-    return {"verdict": "FIXED", "detail": detail + " — committed; it takes effect at the next activation", "changed": True}
+    return {"verdict": "FIXED", "detail": detail + " — committed; it takes effect at the next activation", "changed": True}, verdict, ast_report
+
+
+def ask(cfg: nix.Config, run: Run, fx: dict, question: str, *, pr_cfg: pr.PRConfig | None = None) -> dict:
+    """Diagnose and fix a problem the user described; FIXED / BLOCKED / UNSOLVED, always with the why."""
+    if pr_cfg and pr_cfg.enabled:
+        with pr.PRWorkspace(cfg, run, pr_cfg) as ws:
+            wt_cfg = ws.cfg
+            wt_fx = facts_mod.mine(wt_cfg)
+            res, verdict, ast_report = _ask_core(wt_cfg, run, wt_fx, question)
+            pr_res = pr.publish_pr(
+                ws.worktree_dir,
+                run,
+                ws.pr_cfg,
+                verdict=verdict or prove.Verdict(ok=res.get("verdict") == "FIXED"),
+                ast_report=ast_report or _baseline_ast_report(wt_cfg, wt_fx),
+                summary=res.get("detail", ""),
+                base_ref=ws.start_ref,
+                expected_remote_oid=ws.expected_remote_oid,
+            )
+            res["pr"] = pr_res.as_dict()
+            return res
+
+    res, _, _ = _ask_core(cfg, run, fx, question)
+    return res
 
 
 # ---- the scheduled run --------------------------------------------------------------
 
-def pipeline(cfg: nix.Config, run: Run, *, switch_policy: str, do_bump: bool, only: list[str] | None, max_attempts: int, do_improve: bool, improve_risk: str, allow_heavy: bool = False) -> int:
+
+def _pipeline_body(
+    cfg: nix.Config,
+    run: Run,
+    *,
+    switch_policy: str,
+    do_bump: bool,
+    only: list[str] | None,
+    max_attempts: int,
+    do_improve: bool,
+    improve_risk: str,
+    allow_heavy: bool = False,
+    eval_only_flag: bool = False,
+    pr_mode: bool = False,
+) -> tuple[int, prove.Verdict, dict, dict, dict, str | None, int | None, dict, dict | None]:
     fx = facts_mod.mine(cfg)
     (run.dir / "facts.json").write_text(facts_mod.to_json(fx))
-    eval_only = False
-    gc = collect_garbage(cfg, run, fx)
-    if gc["ran"]:
-        fx = facts_mod.mine(cfg)
+    eval_only = bool(eval_only_flag)
+    gc: dict[str, Any] = {"ran": False, "freed_gib": 0.0, "still_short": False, "pinned": []}
+    if not pr_mode:
+        gc = collect_garbage(cfg, run, fx)
+        if gc["ran"]:
+            fx = facts_mod.mine(cfg)
     short = prove.store_short(fx)
     if short is not None:
         eval_only = True
@@ -767,31 +1206,34 @@ def pipeline(cfg: nix.Config, run: Run, *, switch_policy: str, do_bump: bool, on
         run.note(msg)
         notify("Disk nearly full: eval-only maintenance", msg, "critical")
         switch_policy = "never"
-    if not prove.sudo_ok(cfg) and switch_policy in ("auto", "system-only"):
+    if not pr_mode and not prove.sudo_ok(cfg) and switch_policy in ("auto", "system-only"):
         run.note("sudo -n unavailable: system activation disabled for this run (proofs still run)")
         switch_policy = "hm-only" if switch_policy == "auto" else "never"
-    pending_before = len(pending_list())
-    run.note("adopt: " + "; ".join(adopt(cfg, run, fx)))
-    if prove.boot_short(fx):
-        fx = free_boot(cfg, run, fx)
-        if prove.boot_short(fx):
-            d = fx["runtime"]["disk"]
-            msg = "/boot has %.0f MiB free; ihc needs %.0f MiB (%.2fx a kernel and initrd of ~%.0f MiB). System activation is disabled until /boot has room (remove old system profiles, lower boot.loader.systemd-boot.configurationLimit, or grow /boot)." % (
-                d["boot"]["free_gib"] * 1024, d["boot_need_mib"] * prove.BOOT_MULTIPLIER, prove.BOOT_MULTIPLIER, d["boot_need_mib"])
-            run.note(msg)
-            notify("/boot is full", msg, "critical")
-            if switch_policy in ("auto", "system-only"):
-                switch_policy = "hm-only" if switch_policy == "auto" else "never"
-    drift = commit_drift(cfg, run, "chore(ihc): commit live drift before maintenance")
-    if drift:
-        run.note("committed user drift in " + ", ".join(drift))
 
-    bumped: dict = {"bumped": [], "blocked": {}, "skipped": {}, "deferred": {}, "last_verdict": None}
+    if not pr_mode:
+        run.note("adopt: " + "; ".join(adopt(cfg, run, fx)))
+        if prove.boot_short(fx):
+            fx = free_boot(cfg, run, fx)
+            if prove.boot_short(fx):
+                d = fx["runtime"]["disk"]
+                msg = "/boot has %.0f MiB free; ihc needs %.0f MiB (%.2fx a kernel and initrd of ~%.0f MiB). System activation is disabled until /boot has room (remove old system profiles, lower boot.loader.systemd-boot.configurationLimit, or grow /boot)." % (
+                    d["boot"]["free_gib"] * 1024, d["boot_need_mib"] * prove.BOOT_MULTIPLIER, prove.BOOT_MULTIPLIER, d["boot_need_mib"])
+                run.note(msg)
+                notify("/boot is full", msg, "critical")
+                if switch_policy in ("auto", "system-only"):
+                    switch_policy = "hm-only" if switch_policy == "auto" else "never"
+        drift = commit_drift(cfg, run, "chore(ihc): commit live drift before maintenance")
+        if drift:
+            run.note("committed user drift in " + ", ".join(drift))
+
+    bumped: dict[str, Any] = {"bumped": [], "blocked": {}, "skipped": {}, "deferred": {}, "last_verdict": None}
     if do_bump:
-        bumped = bump(cfg, run, fx, only, max_attempts, eval_only, allow_heavy=allow_heavy)
-    improved = improve(cfg, run, fx, max_attempts, improve_risk) if do_improve else None
+        bumped = _bump_core(cfg, run, fx, only, max_attempts, eval_only, allow_heavy=allow_heavy)
+    improved = improve(cfg, run, fx, max_attempts, improve_risk, eval_only=eval_only) if do_improve else None
     # Only the auto class is ever fixed unattended, and only after the gates in security_fix().
-    secfix = security_fix(cfg, run, fx, max_attempts) if not eval_only and not run.expired() else {"attempted": False, "fixed": False, "reason": "skipped", "held": []}
+    secfix = _security_fix_core(cfg, run, fx, max_attempts, eval_only=eval_only) if not eval_only and not run.expired() else {"attempted": False, "fixed": False, "reason": "skipped", "held": []}
+    secfix.pop("verdict", None)
+    secfix.pop("report", None)
     verdict = bumped.get("last_verdict") if (bumped.get("last_verdict") and not improved and not secfix["fixed"]) else None
     if verdict is None:
         verdict = prove.check(cfg, run, fx, eval_only=eval_only)
@@ -801,15 +1243,16 @@ def pipeline(cfg: nix.Config, run: Run, *, switch_policy: str, do_bump: bool, on
                 commit_drift(cfg, run, "fix: " + (verdict.failed_step or "build") + " (agent)")
     # Scanned before activation, so a proven fix for something exploited in the wild goes live this run.
     sec = security.report(cfg, fx)
-    cvefix = {"attempted": False, "fixed": False, "reason": "skipped", "held": []}
+    cvefix: dict[str, Any] = {"attempted": False, "fixed": False, "reason": "skipped", "held": []}
     if not eval_only and verdict.ok and security.cve_due() and not run.expired():
-        targets = [p for p in (verdict.system_path, verdict.hm_path) if p]
+        fleet_paths = [tv.out_path for tv in verdict.target_verdicts.values() if tv.out_path]
+        targets = list(dict.fromkeys(fleet_paths + [p for p in (verdict.system_path, verdict.hm_path) if p]))
         if targets:
             sec["cve"] = security.cve_scan(cfg, run, targets, sec["eval"].get("values"))
             if not run.expired():
                 cvefix = cve_remediate(cfg, run, fx, sec["cve"], max_attempts, allow_heavy)
                 verdict = cvefix.pop("verdict", None) or verdict
-    act = activate(cfg, run, fx, verdict, switch_policy, do_review=True)
+    act = activate(cfg, run, fx, verdict, switch_policy, do_review=not pr_mode)
     sec["auto_fix"] = secfix
     sec["cve_fix"] = cvefix
     sec["summary"] = security.summary_lines(sec)
@@ -825,20 +1268,122 @@ def pipeline(cfg: nix.Config, run: Run, *, switch_policy: str, do_bump: bool, on
     security.escalate(sec)
     for line in sec["summary"][:2]:
         run.note("security: " + line)
-    gens = prove.generation_count(cfg) if cfg.platform == "nixos" else None
-    docs_result = refresh_docs_if_changed(cfg, run, fx)
+    gens = prove.generation_count(cfg) if cfg.platform in ("nixos", "darwin") else None
+    docs_result = "skipped (PR mode)" if pr_mode else refresh_docs_if_changed(cfg, run, fx)
+    ast_report = run.verdict.get("ast_verification") or _baseline_ast_report(cfg, fx)
+    code = 0 if verdict.ok and act.get("system") not in ("FAILED", "rolled back") and act.get("hm") != "FAILED" else 1
+    return code, verdict, bumped, act, sec, improved, gens, {"gc": gc, "secfix": secfix, "docs": docs_result}, ast_report
 
-    run.verdict = dict(verdict.as_dict(), bumped=bumped["bumped"], blocked=bumped["blocked"], skipped=bumped["skipped"], deferred=bumped.get("deferred", {}), gc=gc, improved=improved, security_fix=secfix, activation=act, generations=gens, docs=docs_result, security=sec["counts"])
+
+def pipeline(
+    cfg: nix.Config,
+    run: Run,
+    *,
+    switch_policy: str,
+    do_bump: bool,
+    only: list[str] | None,
+    max_attempts: int,
+    do_improve: bool,
+    improve_risk: str,
+    allow_heavy: bool = False,
+    eval_only: bool = False,
+    pr_cfg: pr.PRConfig | None = None,
+) -> int:
+    pending_before = len(pending_list())
+    pr_enabled = bool(pr_cfg and pr_cfg.enabled)
+    eff_policy = pr.effective_switch_policy(switch_policy, pr_cfg)
+    pr_dict: dict[str, Any] | None = None
+
+    if pr_enabled and pr_cfg is not None:
+        with pr.PRWorkspace(cfg, run, pr_cfg) as ws:
+            wt_cfg = ws.cfg
+            code, verdict, bumped, act, sec, improved, gens, meta, ast_report = _pipeline_body(
+                wt_cfg,
+                run,
+                switch_policy=eff_policy,
+                do_bump=do_bump,
+                only=only,
+                max_attempts=max_attempts,
+                do_improve=do_improve,
+                improve_risk=improve_risk,
+                allow_heavy=allow_heavy,
+                eval_only_flag=eval_only,
+                pr_mode=True,
+            )
+            pr_res = pr.publish_pr(
+                ws.worktree_dir,
+                run,
+                ws.pr_cfg,
+                verdict=verdict,
+                bumped=bumped["bumped"],
+                blocked=bumped["blocked"],
+                deferred=bumped.get("deferred"),
+                ast_report=ast_report,
+                summary=verdict.summary(),
+                security_report=sec,
+                base_ref=ws.start_ref,
+                expected_remote_oid=ws.expected_remote_oid,
+            )
+            pr_dict = pr_res.as_dict()
+            if pr_res.status in ("error", "blocked"):
+                code = 1
+            revs = {k: (v or "")[:8] for k, v in _lock_revs(wt_cfg).items()}
+    else:
+        code, verdict, bumped, act, sec, improved, gens, meta, ast_report = _pipeline_body(
+            cfg,
+            run,
+            switch_policy=eff_policy,
+            do_bump=do_bump,
+            only=only,
+            max_attempts=max_attempts,
+            do_improve=do_improve,
+            improve_risk=improve_risk,
+            allow_heavy=allow_heavy,
+            eval_only_flag=eval_only,
+            pr_mode=False,
+        )
+        revs = {k: (v or "")[:8] for k, v in _lock_revs(cfg).items()}
+
+    verdict_payload = dict(
+        verdict.as_dict(),
+        bumped=bumped["bumped"],
+        blocked=bumped["blocked"],
+        skipped=bumped["skipped"],
+        deferred=bumped.get("deferred", {}),
+        gc=meta["gc"],
+        improved=improved,
+        security_fix=meta["secfix"],
+        activation=act,
+        generations=gens,
+        docs=meta["docs"],
+        security=sec["counts"],
+        ast_verification=ast_report,
+    )
+    if pr_dict is not None:
+        verdict_payload["pr"] = pr_dict
+    run.verdict = verdict_payload
     run.write_report()
-    history_append({
-        "run": run.id, "ok": verdict.ok, "bumped": bumped["bumped"], "blocked": sorted(bumped["blocked"]), "deferred": bumped.get("deferred", {}), "improved": improved,
-        "closure_bytes": verdict.closure_bytes, "activation": act, "generations": gens,
-        "security": sec["counts"], "security_fix": secfix,
-        "revs": {k: (v or "")[:8] for k, v in _lock_revs(cfg).items()},
-    })
+
+    hist_rec: dict[str, Any] = {
+        "run": run.id,
+        "ok": verdict.ok,
+        "bumped": bumped["bumped"],
+        "blocked": sorted(bumped["blocked"]),
+        "deferred": bumped.get("deferred", {}),
+        "improved": improved,
+        "closure_bytes": verdict.closure_bytes,
+        "activation": act,
+        "generations": gens,
+        "security": sec["counts"],
+        "security_fix": meta["secfix"],
+        "revs": revs,
+    }
+    if pr_dict is not None:
+        hist_rec["pr"] = pr_dict
+    history_append(hist_rec)
     escalated = escalate_repeated_blocks(bumped) if bumped.get("blocked") else []
-    _notify_summary(verdict, bumped, act, improved, gens, run, escalated, pending_before, sec)
-    return 0 if verdict.ok and act.get("system") not in ("FAILED", "rolled back") and act.get("hm") != "FAILED" else 1
+    _notify_summary(verdict, bumped, act, improved, gens, run, escalated, pending_before, sec, pr_info=pr_dict)
+    return code
 
 
 BLOCKED_NIGHTS = 3
@@ -861,7 +1406,18 @@ def escalate_repeated_blocks(bumped: dict) -> list[str]:
     return escalated
 
 
-def _notify_summary(verdict: prove.Verdict, bumped: dict, act: dict, improved: str | None, gens: int | None, run: Run, escalated: list[str] | None = None, pending_before: int = 0, security_report: dict | None = None) -> None:
+def _notify_summary(
+    verdict: prove.Verdict,
+    bumped: dict,
+    act: dict,
+    improved: str | None,
+    gens: int | None,
+    run: Run,
+    escalated: list[str] | None = None,
+    pending_before: int = 0,
+    security_report: dict | None = None,
+    pr_info: dict | None = None,
+) -> None:
     lines = []
     if bumped["bumped"]:
         lines.append("bumped: " + ", ".join(b.split(" ")[0] for b in bumped["bumped"]))
@@ -871,6 +1427,11 @@ def _notify_summary(verdict: prove.Verdict, bumped: dict, act: dict, improved: s
         lines.append("deferred %s: %s — the queue asks the agent to move it to a slow input; `ihc run --allow-heavy` forces the bump" % (k, why))
     if improved:
         lines.append("improved: " + improved[:80])
+    if pr_info:
+        pr_line = "PR (%s): %s" % (pr_info.get("status"), pr_info.get("pr_url") or pr_info.get("branch") or "")
+        if pr_info.get("error"):
+            pr_line += " — " + str(pr_info["error"])[:160]
+        lines.append(pr_line)
     if act.get("hm"):
         lines.append("home-manager: " + act["hm"])
     if act.get("system"):
@@ -878,6 +1439,9 @@ def _notify_summary(verdict: prove.Verdict, bumped: dict, act: dict, improved: s
         if act.get("mode") == "boot":
             lines.append("REBOOT NEEDED: %s. The new generation is the default boot entry; the running system is unchanged until you reboot (the previous generation stays in the menu)."
                          % ("; ".join(act.get("reasons") or ["kernel or drivers changed"])))
+        elif act.get("system") == "deferred":
+            lines.append("ACTIVATION DEFERRED: %s. The system profile is unchanged; run `ihc switch --mode switch` when ready."
+                         % ("; ".join(act.get("reasons") or ["guarded launchd service or busy check"])))
     blocked_reviews = []
     for k, rv in (act.get("review") or {}).items():
         lines.append("post-%s review: %s" % (k, (rv.get("verdict", "?") + " " + rv.get("detail", ""))[:160]))
@@ -894,13 +1458,17 @@ def _notify_summary(verdict: prove.Verdict, bumped: dict, act: dict, improved: s
     if gens is not None and gens < 2:
         lines.append("WARNING: only %d system generation kept — no rollback target. Fix generation retention (see MAINTENANCE.md)." % gens)
     reboot = act.get("mode") == "boot" and act.get("system") == "activated-at-boot"
-    needs_user = bool(blocked_reviews or escalated or new_pending > 0 or reboot)
-    urgency = "critical" if (not verdict.ok or act.get("rollback") or act.get("system") == "FAILED" or (gens is not None and gens < 2) or needs_user) else ("normal" if (bumped["bumped"] or improved or act.get("system") == "switched" or act.get("hm") == "switched") else "low")
-    title = ("REBOOT NEEDED — " if reboot else "ACTION NEEDED — " if needs_user else "") + "Maintenance %s" % ("failed at %s" % verdict.failed_step if not verdict.ok else "ok")
+    deferred_act = act.get("system") == "deferred"
+    pr_failed = bool(pr_info and pr_info.get("status") in ("error", "blocked"))
+    needs_user = bool(blocked_reviews or escalated or new_pending > 0 or reboot or deferred_act or pr_failed)
+    urgency = "critical" if (not verdict.ok or act.get("rollback") or act.get("system") == "FAILED" or (gens is not None and gens < 2) or needs_user) else ("normal" if (bumped["bumped"] or improved or act.get("system") == "switched" or act.get("hm") == "switched" or (pr_info and pr_info.get("status") in ("created", "updated"))) else "low")
+    prefix = "REBOOT NEEDED — " if reboot else "ACTIVATION DEFERRED — " if deferred_act else "ACTION NEEDED — " if needs_user else ""
+    title = prefix + "Maintenance %s" % ("failed at %s" % verdict.failed_step if not verdict.ok else "ok")
     notify(title, "\n".join(lines) or "nothing to do", urgency)
 
 
 # ---- status ------------------------------------------------------------------------------
+
 
 def status_text(cfg: nix.Config) -> str:
     fx = facts_mod.mine(cfg)
@@ -910,6 +1478,9 @@ def status_text(cfg: nix.Config) -> str:
     last = hist[-1] if hist else None
     lines.append("last run: %s %s" % (last["run"], "ok" if last["ok"] else "FAILED") if last else "last run: none")
     lines.append("last successful run: %s" % (last_ok["run"] if last_ok else "never"))
+    if last and last.get("pr"):
+        pr_rec = last["pr"]
+        lines.append("last PR: %s %s" % (pr_rec.get("status", "?"), pr_rec.get("pr_url") or pr_rec.get("branch") or ""))
     if last and last.get("blocked"):
         lines.append("blocked inputs (last run): " + ", ".join(last["blocked"]))
     for k, why in ((last or {}).get("deferred") or {}).items():

@@ -14,24 +14,45 @@ PROTOCOL_VERSION = "2024-11-05"
 # Test hook: when set, tools/call uses this instead of importing ihc.cli.dispatch.
 DISPATCH = None
 
+_FLEET_PROPS = {
+    "fleet": {"type": "boolean", "description": "Target all discovered NixOS, nix-darwin, and home-manager configurations."},
+    "hosts": {"type": "array", "items": {"type": "string"}, "description": "Host/target selectors (id, name, kind:<k>, tag:<t>, glob)."},
+}
+
+_PR_PROPS = {
+    "pr": {"type": "boolean", "default": False, "description": "Explicitly opt in to PR mode (isolated worktree; skips local activation)."},
+    "pr_draft": {"type": "boolean", "default": False, "description": "Create PR as a draft (only when pr=true)."},
+    "no_push": {"type": "boolean", "default": False, "description": "Commit on the PR branch locally without pushing or calling gh (only when pr=true)."},
+    "pr_base": {"type": "string", "description": "PR base branch override (only when pr=true)."},
+    "pr_branch": {"type": "string", "description": "PR head branch override (only when pr=true)."},
+}
+
 TOOLS = [
     {
         "name": "status",
         "description": "Last run, drift, pending decisions",
-        "inputSchema": {"type": "object", "properties": {}},
+        "inputSchema": {"type": "object", "properties": {**_FLEET_PROPS}},
     },
     {
         "name": "facts",
         "description": "Mined system facts JSON",
-        "inputSchema": {"type": "object", "properties": {}},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "static": {"type": "boolean"},
+                **_FLEET_PROPS,
+            },
+        },
     },
     {
         "name": "check",
-        "description": "Run the proof pipeline (build only, never switch)",
+        "description": "Run the proof pipeline (build/eval only, never switch)",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "target": {"type": "string", "enum": ["all", "system", "hm"], "default": "all"},
+                "eval_only": {"type": "boolean"},
+                **_FLEET_PROPS,
             },
         },
     },
@@ -43,6 +64,9 @@ TOOLS = [
             "properties": {
                 "inputs": {"type": "array", "items": {"type": "string"}},
                 "max_attempts": {"type": "integer", "default": 3},
+                "eval_only": {"type": "boolean"},
+                **_FLEET_PROPS,
+                **_PR_PROPS,
             },
         },
     },
@@ -54,23 +78,49 @@ TOOLS = [
             "properties": {
                 "target": {"type": "string", "enum": ["all", "system", "hm"]},
                 "task": {"type": "string"},
+                "eval_only": {"type": "boolean"},
+                **_FLEET_PROPS,
+                **_PR_PROPS,
             },
         },
     },
     {
         "name": "ask",
         "description": "Diagnose and fix a user-described problem under the proof harness",
-        "inputSchema": {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string"},
+                **_FLEET_PROPS,
+                **_PR_PROPS,
+            },
+            "required": ["question"],
+        },
     },
     {
         "name": "aesthetics",
         "description": "Theming source of truth and per-surface colour drift",
-        "inputSchema": {"type": "object", "properties": {}},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "fix": {"type": "boolean"},
+                **_FLEET_PROPS,
+                **_PR_PROPS,
+            },
+        },
     },
     {
         "name": "security",
         "description": "Privilege, credential-exposure and known-vulnerable-package findings for this configuration",
-        "inputSchema": {"type": "object", "properties": {}},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "fix": {"type": "boolean"},
+                "cve": {"type": "boolean"},
+                **_FLEET_PROPS,
+                **_PR_PROPS,
+            },
+        },
     },
     {
         "name": "docs_check",
@@ -88,17 +138,54 @@ def _dispatch(argv: list[str]) -> tuple[int, str]:
     return dispatch(argv)
 
 
+def _fleet_argv(args: dict) -> list[str]:
+    out: list[str] = []
+    if args.get("fleet"):
+        out.append("--fleet")
+    hosts = args.get("hosts")
+    if isinstance(hosts, list) and hosts:
+        out += ["--hosts", ",".join(str(h) for h in hosts if str(h).strip())]
+    elif isinstance(hosts, str) and hosts.strip():
+        out += ["--hosts", hosts.strip()]
+    return out
+
+
+def _pr_argv(args: dict) -> list[str]:
+    """Strict explicit opt-in: PR flags are emitted ONLY when args['pr'] is truthy."""
+    if not args.get("pr"):
+        return []
+    out = ["--pr"]
+    if args.get("pr_draft"):
+        out.append("--pr-draft")
+    if args.get("no_push"):
+        out.append("--no-push")
+    if args.get("pr_base"):
+        out += ["--pr-base", str(args["pr_base"])]
+    if args.get("pr_branch"):
+        out += ["--pr-branch", str(args["pr_branch"])]
+    return out
+
+
 def _argv_for(name: str, args: dict) -> list[str]:
     if name == "status":
-        return ["status"]
+        return ["status"] + _fleet_argv(args)
     if name == "facts":
-        return ["facts"]
+        argv = ["facts"]
+        if args.get("static"):
+            argv.append("--static")
+        return argv + _fleet_argv(args)
     if name == "check":
         target = args.get("target") or "all"
-        return ["check", "--target", target]
+        argv = ["check", "--target", target]
+        if args.get("eval_only"):
+            argv.append("--eval-only")
+        return argv + _fleet_argv(args)
     if name == "bump":
         n = args.get("max_attempts", 3)
         argv = ["bump", "--max-attempts", str(n)]
+        if args.get("eval_only"):
+            argv.append("--eval-only")
+        argv += _fleet_argv(args) + _pr_argv(args)
         argv += list(args.get("inputs") or [])
         return argv
     if name == "fix":
@@ -107,13 +194,23 @@ def _argv_for(name: str, args: dict) -> list[str]:
         task = args.get("task")
         if task:
             argv += ["--task", task]
-        return argv
+        if args.get("eval_only"):
+            argv.append("--eval-only")
+        return argv + _fleet_argv(args) + _pr_argv(args)
     if name == "ask":
-        return ["ask", args["question"]]
+        return ["ask", args["question"]] + _fleet_argv(args) + _pr_argv(args)
     if name == "aesthetics":
-        return ["aesthetics"]
+        argv = ["aesthetics"]
+        if args.get("fix"):
+            argv.append("--fix")
+        return argv + _fleet_argv(args) + _pr_argv(args)
     if name == "security":
-        return ["security"]
+        argv = ["security"]
+        if args.get("fix"):
+            argv.append("--fix")
+        if args.get("cve"):
+            argv.append("--cve")
+        return argv + _fleet_argv(args) + _pr_argv(args)
     if name == "docs_check":
         return ["docs", "check"]
     raise ValueError("unknown tool: %s" % name)
