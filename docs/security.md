@@ -1,14 +1,18 @@
 # Security
 
 `ihc security` reports what in the configuration gives privilege, exposes a credential, or ships a
-package with a known vulnerability.
+package with a known vulnerability. With `--fleet` or `--hosts`, it scans every selected NixOS and
+nix-darwin host in the flake.
 
 ## What it checks
 
 Each finding comes from one of two sources, and the report says which:
 
-- **Your files.** A grep that ignores comments. Each finding has a `path:line`.
-- **The effective values.** One `nix eval` that includes the nixpkgs defaults. For example,
+- **Your files.** A Nix AST scan (`nix_ast`) that inspects real bindings, `fetch*` calls,
+  `permittedInsecurePackages` lists, and multiline `''...''` strings (with exact physical line
+  numbers) while ignoring `#` and `/* ... */` comments. Each finding has a `path:line`.
+- **The effective values.** One batched pure-`builtins` `nix eval` (`nix_graph.eval_apply`) per
+  target host that includes nixpkgs and nix-darwin defaults. For example,
   `services.openssh.settings.PasswordAuthentication` is `true` on a default NixOS host, although
   your files do not set it. If this evaluation fails, ihc shows the nix error and marks those
   checks unknown.
@@ -16,14 +20,15 @@ Each finding comes from one of two sources, and the report says which:
 | Area | What ihc reports |
 |---|---|
 | ssh server | Password login, root login. |
-| Firewall | Firewall off. |
+| Firewall | NixOS firewall off; nix-darwin Application Layer Firewall (`networking.applicationFirewall`) disabled. |
 | sudo | Passwordless sudo for wheel. |
 | nix daemon | `trusted-users` other than root, `require-sigs` off, `accept-flake-config` on. |
 | Groups | Users in the docker, lxd, incus, or libvirt group, when that daemon is enabled. |
-| Accounts | Passwords written in the configuration, autologin. |
-| Packages | Each `permittedInsecurePackages` entry, with the line that permits it, and blanket insecure overrides. |
-| Fetches | `fetchTarball`, `fetchurl`, or `fetchGit` without a hash. |
-| Credentials | Literals in files that are part of the build (they become world-readable in `/nix/store`), and in files that nothing imports. |
+| Accounts | Passwords written in the configuration, autologin (NixOS and macOS `com.apple.loginwindow` guest/autologin). |
+| macOS runtime | When running locally on macOS: FileVault off (`fdesetup`), SIP disabled (`csrutil`), or runtime ALF off (`socketfilterfw`). |
+| Packages | Each `permittedInsecurePackages` entry, with the line that permits it, and blanket insecure overrides (`allowInsecure`, `allowInsecurePredicate`). |
+| Fetches | `fetchTarball`, `fetchurl`, `fetchGit`, `pkgs.fetchFromGitHub`, etc. without a hash (regardless of how many lines the attrset spans). |
+| Credentials | Literals in files that are part of the build (they become world-readable in `/nix/store`), and in files that nothing imports. AST scanning skips comments, `${...}`, `config.sops.*`, and `*File`/`*Path` bindings. |
 | ssh client | A home-manager ssh client with host-key checking off or agent forwarding on. |
 | nixpkgs age | The pinned and the running nixpkgs: medium after 45 days, high after 180 days. |
 
@@ -32,7 +37,8 @@ Each finding comes from one of two sources, and the report says which:
 ihc gives only two kinds of finding to an agent:
 
 1. An unhashed remote fetch. The agent pins it to the content that it fetches today.
-   `ihc security --fix` does this now; the nightly run does it after the gates.
+   `ihc security --fix` does this now (and `--pr` submits the fix as a pull request instead of
+   touching your live branch); the nightly run does it after the gates.
 2. A package that is exploited in the wild. Only the nightly run does this
    ([Exploited in the wild](#exploited-in-the-wild)).
 
@@ -44,9 +50,9 @@ Three gates apply to both:
 - **No retry.** A fix that fails its proof is reverted and not tried again for
   `IHC_SECURITY_BACKOFF_DAYS` (30) days.
 
-ihc reports all other findings and does not edit them. A change to ssh, the firewall, sudo, users,
-or groups can lock you out, so you make it. The high-severity findings go into one `security`
-decision. ihc raises it again only when that set changes.
+ihc reports all other findings (including ssh, firewall, sudo, users, groups, and macOS login/ALF
+settings) and does not edit them. The high-severity findings go into one `security` decision. ihc
+raises it again only when that set changes.
 
 ## Accept a finding
 
@@ -78,7 +84,8 @@ run is out of time.
 Scanners match by package name and version, so some matches are false. A package that has the same
 name as a different package gets that package's CVEs. Read the result as an order for triage. A
 CVE with no score shows as unscored. The report lists the store paths that it scanned and how many
-of them still have a deriver, because a scanner skips paths without one.
+of them still have a deriver (`nix path-info --recursive --json`), because a scanner skips paths
+without one.
 
 ## Exploited in the wild
 
@@ -87,7 +94,8 @@ ihc acts only on CVEs in the CISA
 which it downloads not more than once a day. Other CVEs wait for the nightly bump to bring the fix.
 
 For each such package, ihc finds the listening processes that load it (`ss -tulpn` and
-`/proc/<pid>/maps`). Then it checks if the open ports of the firewall reach them:
+`/proc/<pid>/maps` on Linux; `lsof` on macOS). Then it checks if the open ports of the firewall
+reach them:
 
 | Reachable | The agent may |
 |---|---|

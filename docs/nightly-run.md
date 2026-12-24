@@ -5,28 +5,35 @@
 `ihc run` does these steps in this order.
 
 1. **Lock and mine.** Take the run lock. A second `ihc` stops with exit 75. Mine the facts of the
-   system.
+   system (and fleet targets when `--fleet` or `--hosts` is active) via Nix AST and flake-graph
+   inspection (including transitive `follows` and cross-file home-manager input tracking).
 2. **Store space.** If `/nix/store` has less than `IHC_MIN_STORE_FREE_GIB` free, collect garbage
    ([Disk space](safety.md#disk-space)). If it is still short, this run proves by evaluation only
    and activates nothing.
 3. **sudo.** Without passwordless sudo, activate home-manager only.
-4. **Adopt and /boot.** Put the trees under git. If `/boot` has too little space, remove the boot
-   entries of deleted generations, then delete system generations older than `IHC_GC_KEEP_DAYS`.
-   If it is still short, do not activate the system.
-5. **Commit your edits.** Commit what you changed by hand, so that each change ihc makes is a
-   separate commit. A `flake.lock` that moved outside a bump is named in that commit.
+4. **Adopt and /boot.** In local mode, put the trees under git; on NixOS, if `/boot` has too little
+   space, remove the boot entries of deleted generations, then delete system generations older than
+   `IHC_GC_KEEP_DAYS`. If `/boot` is still short, do not activate the system. (Skipped in `--pr`
+   mode.)
+5. **Commit your edits.** In local mode, commit what you changed by hand, so that each change ihc
+   makes is a separate commit. A `flake.lock` that moved outside a bump is named in that commit.
 6. **Bump.** Update inputs one at a time, `nixpkgs` first. Skip inputs pinned to a commit and local
-   inputs. A break goes to the fix loop. If the loop fails, revert the lock and the agent's edits,
-   and mark the input blocked. Defer [heavy builds](#heavy-builds).
+   inputs. Prove every selected target (in fleet mode, a break on any host fails the bump). A break
+   goes to the fix loop. If the loop fails, revert the lock and the agent's edits, and mark the
+   input blocked. Defer [heavy builds](#heavy-builds).
 7. **Improve.** With `--improve`, do one queue item from MAINTENANCE.md.
-8. **Pin fetches.** Pin unhashed remote fetches that passed the
+8. **Pin fetches.** Pin unhashed remote fetches found by the AST scanner that passed the
    [security gates](security.md#what-ihc-fixes).
-9. **Final proof.** Prove the final tree. ihc uses the last bump's proof again when nothing changed
-   after it. A failure goes to the fix loop.
+9. **Final proof.** Prove all selected targets on the final tree. ihc reuses the last bump's proof
+   when nothing changed after it. A failure goes to the fix loop.
 10. **CVE scan.** When a scan is due, scan the proved closures and fix packages that are
     [exploited in the wild](security.md#exploited-in-the-wild).
-11. **Activate and review.** Activate per `--switch`, home-manager first, then the system. An agent
-    then [reviews](#review-after-activation) each activation.
+11. **Activate and review — or publish PR.**
+    - In local mode: activate local activatable targets per `--switch`, home-manager first, then
+      the system. An agent then [reviews](#review-after-activation) each activation. Non-local fleet
+      targets are proved only, never activated on this machine.
+    - In `--pr` mode: skip activation and review; run the pre-push secret scan, push the PR branch
+      (unless `--no-push`), and create or update the GitHub PR.
 12. **Report.** Write the report and `security.json`. Raise pending decisions. Write the host
     documents again if the facts changed. Send one notification.
 
@@ -34,65 +41,91 @@
 
 | `--switch` | Activates |
 |---|---|
-| `auto` (default) | home-manager, then the system |
-| `hm-only` | home-manager only |
-| `system-only` | the system only |
+| `auto` (default) | local home-manager, then local system |
+| `hm-only` | local home-manager only |
+| `system-only` | local system only |
 | `never` | nothing; proofs and commits still happen |
 
-A short store, a short `/boot`, or no passwordless sudo narrows the policy for that run.
+A short store, a short `/boot` (NixOS), no passwordless sudo, or `--pr` narrows the policy for
+that run (`--pr` always forces `never`).
 
-## switch or boot
+## switch, boot, or defer
 
-`switch` activates the new system now. `boot` makes it the default boot entry and leaves the
-running system untouched until you reboot. ihc uses `boot` when one of these is true:
+On **NixOS**, `switch` activates the new system now, and `boot` makes it the default boot entry and
+leaves the running system untouched until you reboot. ihc uses `boot` when one of these is true:
 
 - The kernel, the initrd, the kernel modules, or the NVIDIA driver (`nvidia-smi`) changed.
-- dry-activate says that a guarded unit would restart or stop.
+- dry-activate says that a guarded systemd unit would restart or stop.
 - A busy check exits 0.
 
-Guarded units are your `## Guarded units`, `IHC_GUARDED_UNITS`, and a built-in pattern list:
-`display-manager`, `greetd`, `sddm`, `gdm`, `docker`, `podman`, `containerd`, `libvirtd`,
-`postgresql`, `mysql`, `mariadb`, `redis`, `pipewire`, `pulseaudio`, `jack`.
+On **nix-darwin**, macOS has no next-boot activation. ihc dry-activates by diffing the generated
+`Library/LaunchDaemons` and `Library/LaunchAgents` property lists (`plistlib`) against the active
+generation. When a guarded launchd label would restart or stop, or a busy check exits 0, ihc uses
+`defer`: it leaves `/nix/var/nix/profiles/system` untouched and sends an `ACTIVATION DEFERRED`
+notification with the manual activation command.
 
-A boot-mode activation sends a `REBOOT NEEDED` notification. The previous generation stays in the
-boot menu. home-manager always activates at once.
+Guarded patterns are your `## Guarded units`, `IHC_GUARDED_UNITS`, and the built-in pattern lists:
+
+- **NixOS:** `display-manager`, `greetd`, `sddm`, `gdm`, `docker`, `podman`, `containerd`,
+  `libvirtd`, `postgresql`, `mysql`, `mariadb`, `redis`, `pipewire`, `pulseaudio`, `jack`.
+- **nix-darwin:** `org.nixos.nix-daemon`, `nix-daemon`, `tailscale`, `com.docker`, `colima`,
+  `orbstack`, `postgresql`, `mariadb`, `mysql`, `redis`, `yabai`, `skhd`, `aerospace`, `openssh`.
+
+A `boot` activation on NixOS sends a `REBOOT NEEDED` notification (the previous generation stays in
+the boot menu). home-manager always activates at once.
 
 ## Health check and rollback
 
-Before and after a system `switch`, ihc records:
+Before and after a local system `switch`, ihc records:
 
-- failed units, system and user;
-- active units, system and user;
-- listening ports and the default route;
-- the result of each health probe.
+- **NixOS:** failed and active systemd units (system and user), listening ports (`ss`), default
+  route (`ip route`), and health probes.
+- **nix-darwin:** `launchctl list` non-zero/crashed jobs and loaded labels (system and user),
+  listening ports (`lsof`), default route (`route -n get default`), and health probes.
 
-A new failed unit, a unit that stopped, a lost port or route, or a probe that stopped passing is a
-regression. ihc then rolls back: `nix-env --rollback` on the system profile, then
-`switch-to-configuration switch`. A switch that fails also rolls back. The evidence is in
-`health.json`.
+A new failed unit or crashed launchd job, a service that stopped, a lost port or route, or a probe
+that stopped passing is a regression. ihc then rolls back:
 
-When fewer than 2 system generations exist, there is no rollback target, and ihc sends a warning.
+- **NixOS:** `nix-env -p /nix/var/nix/profiles/system --rollback`, then
+  `switch-to-configuration switch`.
+- **nix-darwin:** `nix-env -p /nix/var/nix/profiles/system --rollback`, `<prev>/activate-user` if
+  present (legacy nix-darwin), then `sudo /nix/var/nix/profiles/system/activate`.
 
-> [!NOTE]
-> The rollback is tested only with a simulated health regression.
+A switch that fails also rolls back. The evidence is in `health.json`. When fewer than 2 system
+generations exist (on NixOS or nix-darwin), there is no rollback target and ihc sends a warning.
 
 home-manager has no rollback, and the health probes run only around a system switch. The review
 after activation covers home-manager.
 
 ## Review after activation
 
-After each activation, an agent gets the closure diff, the units that the activation touched,
-their status, the failed units, and the journal since the activation. It checks that the changed
-programs work, with their real tools and logs. Its verdict is `HEALTHY`, `FIXED`, or `BLOCKED`.
+After each local activation, an agent gets the closure diff, the touched units or launchd jobs,
+their status, failed units/jobs, and logs since the activation (`journalctl` on NixOS; `launchctl
+print`, `log show`, and `~/Library/Logs` on nix-darwin). It checks that the changed programs work,
+with their real tools and logs. Its verdict is `HEALTHY`, `FIXED`, or `BLOCKED`.
 
-If it finds a regression in the configuration, it fixes it. ihc checks the fix against the agent
-policy and proves it.
+If it finds a regression in the configuration, it fixes it. ihc checks the fix against the AST and
+eval-graph agent policy and proves it.
 
 - ihc activates a home-manager fix at once.
 - A system fix is committed, and the next run activates it.
 - A `BLOCKED` verdict raises a `review` decision.
 
 `ihc switch --no-review` skips the review.
+
+## Pull-request mode
+
+With `--pr` (or `IHC_PR_MODE=1`), `run`, `bump`, `fix`, `security`, `aesthetics`, and `ask` execute
+inside an isolated git worktree on a PR branch (default `ihc/maintenance` for `run`, `ihc/<cmd>`
+for other commands) and never activate locally:
+
+1. All selected targets (single host or `--fleet`) are proved in the worktree.
+2. On a passing proof with commits ahead of the base branch, ihc runs the pre-push secret scan.
+3. Unless `--no-push` is set, ihc pushes (with `--force-with-lease` when updating an existing PR
+   branch) and idempotently creates or updates the PR via `gh`.
+4. The PR body (`pr-body.md` in the run directory) includes a fleet verification table (target,
+   kind, system, proof level, status, closure size and delta), the AST & eval-graph verification
+   summary, bumped/blocked/deferred inputs, commit list, and collapsible closure diffs.
 
 ## Heavy builds
 

@@ -11,13 +11,14 @@ Each run ends with one summary notification:
 | Title | Urgency | Meaning |
 |---|---|---|
 | `Maintenance ok` | low, or normal if something changed | Nothing needs you. |
-| `REBOOT NEEDED — Maintenance ok` | critical | The system is activated for the next boot. Reboot when convenient. |
+| `REBOOT NEEDED — Maintenance ok` | critical | On NixOS, the system is activated for the next boot. Reboot when convenient. |
+| `ACTIVATION DEFERRED — Maintenance ok` | normal / critical | On nix-darwin, a guarded launchd job changed or a busy check hit; the profile was left untouched. Run the manual `darwin-rebuild switch` command when convenient. |
 | `ACTION NEEDED — Maintenance …` | critical | A new pending decision, a blocked review, or an input blocked 3 runs in a row. |
-| `Maintenance failed at <step>` | critical | The final proof failed. Nothing was activated. |
+| `Maintenance failed at <step>` | critical | The final proof failed. Nothing was activated or pushed. |
 
 These conditions also send their own notification: no agent logged in, a change rejected by
-policy, a store nearly full, a full `/boot`, an agent usage limit, and secrets found in a config
-tree.
+policy, a store nearly full, a full `/boot` (NixOS), an agent usage limit, and secrets found in a
+config tree.
 
 ## Pending decisions
 
